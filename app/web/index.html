@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Family MCP Portal — Trợ lý Gia đình cho XiaoZhi &amp; Gemini Live</title>
+<style>
+:root{--bg:#f2faf8;--card:#ffffff;--teal:#0f5c54;--teal2:#157a6e;--mint:#d9f3ec;--ink:#0f172a;--muted:#475569;--line:#d5e7e2;--ok:#15803d;--warn:#b45309;--bad:#b91c1c}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{background:linear-gradient(135deg,var(--teal),var(--teal2));color:#fff;padding:16px 20px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+header h1{margin:0;font-size:20px;display:flex;align-items:center;gap:8px}
+header small{opacity:.88;display:block;font-size:13px;margin-top:2px}
+.stats{display:flex;gap:8px;flex-wrap:wrap}
+.pill{background:rgba(255,255,255,.16);padding:5px 11px;border-radius:999px;font-size:12px;font-weight:600}
+nav{background:#fff;border-bottom:1px solid var(--line);display:flex;gap:6px;padding:10px 20px;flex-wrap:wrap;position:sticky;top:0;z-index:5}
+nav button{border:1px solid var(--line);background:#fff;color:var(--ink);padding:8px 14px;border-radius:10px;font-weight:600;cursor:pointer;font-size:13px}
+nav button.active{background:var(--teal);color:#fff;border-color:var(--teal)}
+main{max-width:1120px;margin:18px auto;padding:0 16px 40px}
+.grid2{display:grid;grid-template-columns:1.15fr .85fr;gap:16px}
+@media(max-width:860px){.grid2{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 4px 16px rgba(15,92,84,.05)}
+.card.dark{background:linear-gradient(155deg,#0d4a44,#136a60);color:#fff;border:none}
+.card.dark label,.card.dark .muted{color:#cbeee5}
+h2{margin:0 0 12px;font-size:17px}
+h3{margin:0 0 8px;font-size:15px}
+label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:10px 0 4px}
+input,select,textarea{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:10px;font-size:14px;background:#fff;color:var(--ink)}
+textarea{min-height:74px;font-family:ui-monospace,Consolas,monospace;font-size:13px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.btn{border:none;border-radius:10px;padding:9px 15px;font-weight:600;cursor:pointer;font-size:13px}
+.btn.pri{background:var(--teal);color:#fff}
+.btn.sec{background:var(--mint);color:var(--teal)}
+.btn.dan{background:#fee2e2;color:var(--bad)}
+.btn.sm{padding:5px 10px;font-size:12px}
+.checks{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.chk{display:inline-flex;align-items:center;gap:5px;background:var(--bg);border:1px solid var(--line);padding:5px 10px;border-radius:999px;font-size:12px;cursor:pointer}
+.chk input{width:auto;margin:0}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+.b-ok{background:#dcfce7;color:var(--ok)}.b-warn{background:#fef3c7;color:var(--warn)}.b-bad{background:#fee2e2;color:var(--bad)}.b-kid{background:#e0f2fe;color:#0369a1}
+.tools-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px}
+.tool-card{border:1px solid var(--line);border-radius:12px;padding:12px;background:#fbfffe;display:flex;flex-direction:column;justify-content:space-between;gap:8px}
+.tool-card .ex{font-size:12px;color:var(--teal);background:var(--mint);padding:5px 8px;border-radius:8px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:8px 0 0}
+.hidden{display:none}
+.muted{color:var(--muted);font-size:13px}
+.codebox{background:rgba(0,0,0,.22);padding:8px 10px;border-radius:8px;font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all;margin-top:4px}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>🏠 Family MCP Portal <span class="pill">MIT · Docker</span></h1>
+    <small>Trợ lý gia đình dùng chung cho <b>xiaozhi.me</b>, <b>Gemini Live</b> &amp; <b>Music Server R1</b></small>
+  </div>
+  <div class="stats" id="hdr-stats">
+    <span class="pill">Đang tải...</span>
+  </div>
+</header>
+
+<nav>
+  <button id="nb-devices" class="active" onclick="showTab('devices')">🔌 Thiết bị &amp; Kết nối</button>
+  <button id="nb-tools" onclick="showTab('tools')">🧰 Kho Công cụ &amp; Test</button>
+  <button id="nb-family" onclick="showTab('family')">📔 Sổ tay Gia đình</button>
+  <button id="nb-settings" onclick="showTab('settings')">🎵 Nhạc R1 &amp; Cài đặt</button>
+  <button id="nb-logs" onclick="showTab('logs')">📜 Nhật ký</button>
+</nav>
+
+<main>
+  <div id="auth-bar" class="card hidden">
+    <h3>🔒 Cổng đang bật bảo vệ mật khẩu quản trị (ADMIN_PASSWORD)</h3>
+    <div class="row">
+      <input id="admin-pwd" type="password" placeholder="Nhập ADMIN_PASSWORD..." style="max-width:280px">
+      <button class="btn pri" onclick="saveAdminPwd()">Đăng nhập</button>
+    </div>
+  </div>
+
+  <!-- TAB 1: DEVICES -->
+  <section id="tab-devices">
+    <div class="grid2">
+      <div class="card">
+        <h2>➕ Thêm thiết bị mới</h2>
+        <label>Tên thiết bị / Phòng</label>
+        <input id="d-name" placeholder="VD: ES3C40P Bàn học bé Tin / Loa phòng khách">
+        <label>Loại kết nối</label>
+        <select id="d-kind" onchange="toggleWssInput()">
+          <option value="xiaozhi_wss">XiaoZhi.me (Dán Link WSS — không cần mở port NAT)</option>
+          <option value="gemini_client">Gemini Live Client (ES3C40P / App điện thoại)</option>
+          <option value="mcp_client">Standard MCP HTTP (/mcp — Claude / n8n / App)</option>
+        </select>
+        <div id="d-wss-wrap">
+          <label>Link WSS từ xiaozhi.me (Agent → MCP Settings)</label>
+          <input id="d-wss" placeholder="wss://api.xiaozhi.me/mcp/?token=...">
+        </div>
+        <label>Thành viên mặc định</label>
+        <select id="d-member">
+          <option value="chung">Cả nhà (chung)</option>
+          <option value="be">Các bé (be)</option>
+          <option value="ong_ba">Ông bà (ong_ba)</option>
+          <option value="ba">Ba (ba)</option>
+          <option value="me">Mẹ (me)</option>
+        </select>
+        <label>Chọn Pack công cụ cho thiết bị này</label>
+        <div class="checks" id="d-packs">
+          <label class="chk"><input type="checkbox" value="vietnam_life" checked> 🇻🇳 Đời sống VN</label>
+          <label class="chk"><input type="checkbox" value="study_stem" checked> 📚 Học tập STEM</label>
+          <label class="chk"><input type="checkbox" value="family_hub" checked> 🏠 Gia đình chung</label>
+          <label class="chk"><input type="checkbox" value="kids_media" checked> 🎵 Giải trí &amp; Nhạc R1</label>
+        </div>
+        <div class="checks" style="margin-top:10px">
+          <label class="chk"><input type="checkbox" id="d-kids"> 🛡️ Bật Chế độ Trẻ em (Kids Mode: lọc công cụ an toàn &amp; chặn xóa ký ức)</label>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="btn pri" onclick="addDevice()">Thêm &amp; Kết nối</button>
+          <span id="d-msg" class="muted"></span>
+        </div>
+      </div>
+
+      <div class="card dark">
+        <h2>🚀 Dùng chung XiaoZhi &amp; Gemini Live</h2>
+        <p class="muted" style="margin-top:0">1 server Docker duy nhất — chạy Local NAS hay Public VPS đều được:</p>
+        <h3>1. Với XiaoZhi.me</h3>
+        <div class="muted">Dán <b>Link WSS</b> bên trái → Server tự nối outbound WS, không cần mở port router!</div>
+        <h3 style="margin-top:12px">2. Với Gemini Live (ES3C40P / App)</h3>
+        <div class="codebox" id="ep-gemini-boot">GET /v1/gemini/bootstrap</div>
+        <div class="codebox" id="ep-gemini-call">POST /v1/tools/call</div>
+        <h3 style="margin-top:12px">3. Chuẩn MCP HTTP</h3>
+        <div class="codebox" id="ep-mcp">POST /mcp</div>
+        <div class="muted" style="margin-top:8px">Gửi kèm header: <code>Authorization: Bearer &lt;device_token&gt;</code></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h2>📱 Thiết bị đã đăng ký</h2>
+        <button class="btn sec sm" onclick="loadDevices()">Làm mới</button>
+      </div>
+      <table>
+        <thead><tr><th>Thiết bị</th><th>Loại &amp; Trạng thái</th><th>Chế độ &amp; Packs</th><th>Token / Hành động</th></tr></thead>
+        <tbody id="dev-tbody"><tr><td colspan="4" class="muted">Đang tải...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 2: TOOLS & SANDBOX -->
+  <section id="tab-tools" class="hidden">
+    <div class="card">
+      <h2>🧪 Test thử công cụ trực tiếp (Sandbox)</h2>
+      <div class="grid2">
+        <div>
+          <label>Chọn công cụ</label>
+          <select id="sb-tool" onchange="fillSandboxTemplate()"></select>
+          <label>Tham số JSON</label>
+          <textarea id="sb-args">{}</textarea>
+          <div class="row" style="margin-top:8px">
+            <label class="chk"><input type="checkbox" id="sb-kids"> Chạy thử với Kids Mode</label>
+            <button class="btn pri" onclick="runSandbox()">Chạy thử ngay</button>
+          </div>
+        </div>
+        <div>
+          <label>Kết quả trả về</label>
+          <pre id="sb-out">Chọn 1 công cụ rồi bấm "Chạy thử ngay"...</pre>
+        </div>
+      </div>
+    </div>
+    <div id="packs-container"></div>
+  </section>
+
+  <!-- TAB 3: FAMILY HUB -->
+  <section id="tab-family" class="hidden">
+    <div class="grid2">
+      <div class="card">
+        <h2>🧠 Sổ nhớ Gia đình (SQLite + FTS5)</h2>
+        <div class="row">
+          <input id="fm-member" value="chung" style="width:110px" placeholder="chung/be/ba">
+          <input id="fm-title" style="flex:1" placeholder="Tiêu đề (VD: Ngày giỗ ông nội)">
+        </div>
+        <input id="fm-content" style="margin-top:6px" placeholder="Nội dung cần nhớ...">
+        <div class="row" style="margin-top:8px">
+          <button class="btn pri sm" onclick="addMemory()">+ Lưu ghi nhớ</button>
+          <input id="fm-search" style="flex:1" placeholder="Tìm không dấu..." oninput="loadFamily()">
+        </div>
+        <div id="fm-list" style="margin-top:10px"></div>
+      </div>
+
+      <div>
+        <div class="card">
+          <h2>⏰ Nhắc lịch &amp; Uống thuốc</h2>
+          <div class="row">
+            <input id="rem-member" value="ong_ba" style="width:100px">
+            <input id="rem-title" style="flex:1" placeholder="VD: Uống thuốc huyết áp">
+            <input id="rem-due" style="width:130px" placeholder="08:00 hàng ngày">
+          </div>
+          <button class="btn pri sm" style="margin-top:8px" onclick="addReminder()">+ Thêm lời nhắc</button>
+          <div id="rem-list" style="margin-top:10px"></div>
+        </div>
+        <div class="card">
+          <h2>🛒 Danh sách đi chợ</h2>
+          <div class="row">
+            <input id="sh-item" style="flex:1" placeholder="VD: Sữa tươi không đường">
+            <input id="sh-qty" style="width:110px" placeholder="2 lốc">
+            <button class="btn pri sm" onclick="addShopping()">+ Thêm</button>
+          </div>
+          <div id="sh-list" style="margin-top:10px"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: MUSIC R1 & SETTINGS -->
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <h2>🎵 Kết nối TechshareVN-Music-Server-for-AI (Loa R1 / YouTube / Radio)</h2>
+      <p class="muted">Tái sử dụng trực tiếp máy chủ nhạc R1 của bạn (hỗ trợ cả URL LAN lẫn đường dẫn bảo vệ <code>/k/&lt;bridge_key&gt;</code>).</p>
+      <label>Địa chỉ Music Server URL</label>
+      <div class="row">
+        <input id="set-music" style="flex:1" placeholder="http://music-server:8765 hoặc http://192.168.1.50:8765 hoặc https://music.domain/k/KEY">
+        <button class="btn pri" onclick="saveSettings()">Lưu</button>
+        <button class="btn sec" onclick="testMusicHealth()">Kiểm tra kết nối</button>
+      </div>
+      <pre id="music-health-out">Bấm "Kiểm tra kết nối" để test /health của Music Server R1.</pre>
+    </div>
+
+    <div class="card">
+      <h2>🔄 Cập nhật phần mềm tự động (GitHub Releases + SHA-256 + Auto-Rollback)</h2>
+      <p class="muted">Cơ chế tương tự <b>TechshareVN-Music-Server-for-AI</b>: kiểm tra bản mới từ GitHub Releases, kiểm tra mã băm <code>SHA256SUMS</code>, chạy <code>self-test</code> rồi khởi động lại qua Supervisor (tự rollback nếu khởi động lỗi).</p>
+      <label>GitHub Repository (<code>owner/repo</code>)</label>
+      <div class="row">
+        <input id="set-repo" style="flex:1" placeholder="vitinhthanhphat-png/family-mcp-portal">
+        <button class="btn pri" onclick="saveRepo()">Lưu Repo</button>
+        <button class="btn sec" onclick="checkUpdates()">🔍 Kiểm tra bản mới</button>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn pri" id="btn-upd-apply" onclick="applyAppUpdate()" disabled>⬇️ Cập nhật ngay</button>
+        <button class="btn dan" id="btn-upd-rollback" onclick="rollbackApp()" disabled>↩️ Khôi phục bản cũ (Rollback)</button>
+        <span id="upd-badge" class="badge b-ok">Đang tải...</span>
+      </div>
+      <pre id="upd-out">Bấm "Kiểm tra bản mới" để tra cứu GitHub Releases.</pre>
+    </div>
+  </section>
+
+  <!-- TAB 5: LOGS -->
+  <section id="tab-logs" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h2>📜 Nhật ký gọi công cụ gần nhất</h2>
+        <button class="btn sec sm" onclick="loadLogs()">Làm mới</button>
+      </div>
+      <table>
+        <thead><tr><th>Thời gian</th><th>Thiết bị / Gateway</th><th>Công cụ</th><th>Trạng thái</th><th>Tóm tắt</th></tr></thead>
+        <tbody id="logs-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let allPacks = [], allTools = [];
+function hdr(){
+  const p = localStorage.getItem('fmp_admin_pwd') || '';
+  return p ? {'X-Admin-Password': p, 'Content-Type': 'application/json'} : {'Content-Type': 'application/json'};
+}
+async function api(url, opts={}){
+  const r = await fetch(url, {...opts, headers: {...hdr(), ...(opts.headers||{})}});
+  if(r.status === 401){ $('auth-bar').classList.remove('hidden'); throw new Error('Unauthorized'); }
+  $('auth-bar').classList.add('hidden');
+  return r.json();
+}
+function saveAdminPwd(){
+  localStorage.setItem('fmp_admin_pwd', $('admin-pwd').value.trim());
+  boot();
+}
+function showTab(name){
+  ['devices','tools','family','settings','logs'].forEach(t=>{
+    $('tab-'+t).classList.toggle('hidden', t!==name);
+    $('nb-'+t).classList.toggle('active', t===name);
+  });
+  if(name==='family') loadFamily();
+  if(name==='settings') loadUpdateStatus();
+  if(name==='logs') loadLogs();
+}
+function toggleWssInput(){
+  $('d-wss-wrap').classList.toggle('hidden', $('d-kind').value !== 'xiaozhi_wss');
+}
+async function boot(){
+  try{
+    const ov = await api('/api/overview');
+    const base = ov.public_base_url || window.location.origin;
+    $('ep-gemini-boot').textContent = `GET  ${base}/v1/gemini/bootstrap`;
+    $('ep-gemini-call').textContent = `POST ${base}/v1/tools/call`;
+    $('ep-mcp').textContent = `POST ${base}/mcp`;
+    $('set-music').value = ov.music_server_url || '';
+    $('hdr-stats').innerHTML = `
+      <span class="pill">🧰 ${ov.tool_count} công cụ (${ov.pack_count} Pack)</span>
+      <span class="pill">📱 ${ov.device_count} thiết bị (${ov.xiaozhi_online} WSS Online)</span>
+      <span class="pill">${ov.admin_protected ? '🔒 Bảo vệ mật khẩu' : '🏡 Chế độ LAN mở'}</span>`;
+    await Promise.all([loadDevices(), loadPacks()]);
+  }catch(e){}
+}
+async function loadDevices(){
+  const d = await api('/api/devices');
+  const tb = $('dev-tbody');
+  if(!d.devices.length){
+    tb.innerHTML = '<tr><td colspan="4" class="muted">Chưa có thiết bị nào. Thêm Link WSS xiaozhi.me hoặc thiết bị Gemini Live ở trên!</td></tr>';
+    return;
+  }
+  tb.innerHTML = d.devices.map(x=>{
+    const st = x.status?.state || 'offline';
+    const cls = (st==='online'||st==='ready') ? 'b-ok' : (st==='connecting' ? 'b-warn' : 'b-bad');
+    return `<tr>
+      <td><b>${x.name}</b><div class="muted">${x.id} · thành viên: ${x.active_member}</div></td>
+      <td><div>${x.kind}</div><span class="badge ${cls}">${st.toUpperCase()}</span>${x.status?.last_error ? `<div class="muted">${x.status.last_error}</div>`:''}</td>
+      <td>${x.kids_mode ? '<span class="badge b-kid">🛡️ Kids Mode</span> ':''}<div class="muted">${(x.enabled_packs||[]).join(', ')}</div></td>
+      <td>
+        <div class="muted" style="font-family:monospace;font-size:11px;word-break:break-all">${x.device_token}</div>
+        <div class="row" style="margin-top:6px">
+          ${x.kind==='xiaozhi_wss'?`<button class="btn sec sm" onclick="reconnectDev('${x.id}')">Kết nối lại</button>`:''}
+          <button class="btn sec sm" onclick="toggleKids('${x.id}', ${!x.kids_mode})">${x.kids_mode?'Tắt Kids':'Bật Kids'}</button>
+          <button class="btn dan sm" onclick="delDev('${x.id}')">Xóa</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+async function addDevice(){
+  const packs = [...document.querySelectorAll('#d-packs input:checked')].map(i=>i.value);
+  const body = {
+    name: $('d-name').value.trim() || 'Thiết bị gia đình',
+    kind: $('d-kind').value,
+    wss_url: $('d-wss').value.trim(),
+    enabled_packs: packs,
+    kids_mode: $('d-kids').checked,
+    active_member: $('d-member').value,
+  };
+  const r = await fetch('/api/devices', {method:'POST', headers:hdr(), body:JSON.stringify(body)});
+  const j = await r.json();
+  if(!r.ok){ $('d-msg').textContent = 'Lỗi: ' + (j.detail || r.status); return; }
+  $('d-msg').textContent = 'Đã thêm thiết bị!';
+  $('d-name').value = ''; $('d-wss').value = '';
+  boot();
+}
+async function reconnectDev(id){ await api('/api/devices/'+id+'/reconnect',{method:'POST'}); loadDevices(); }
+async function toggleKids(id, km){ await api('/api/devices/'+id,{method:'PATCH',body:JSON.stringify({kids_mode:km})}); loadDevices(); }
+async function delDev(id){ if(!confirm('Xóa thiết bị này?')) return; await api('/api/devices/'+id,{method:'DELETE'}); boot(); }
+
+async function loadPacks(){
+  const d = await api('/api/packs');
+  allPacks = d.packs;
+  allTools = allPacks.flatMap(p=>p.tools);
+  $('sb-tool').innerHTML = allTools.map(t=>`<option value="${t.name}">${t.title_vi} (${t.name})</option>`).join('');
+  fillSandboxTemplate();
+  $('packs-container').innerHTML = allPacks.map(p=>`
+    <div class="card">
+      <h2>${p.icon} ${p.name_vi} <span class="badge b-ok">${p.tool_count} công cụ</span></h2>
+      <p class="muted" style="margin-top:0">${p.description_vi}</p>
+      <div class="tools-grid">
+        ${p.tools.map(t=>`
+          <div class="tool-card">
+            <div>
+              <div class="row" style="justify-content:space-between">
+                <b>${t.title_vi}</b>
+                ${t.kids_safe ? '<span class="badge b-kid">Kids Safe</span>' : '<span class="badge b-warn">Người lớn</span>'}
+              </div>
+              <div class="muted" style="margin:6px 0">${t.description}</div>
+            </div>
+            <div>
+              <div class="ex">Dùng: "${t.example_prompt}"</div>
+              <button class="btn sec sm" style="margin-top:6px" onclick="pickSandbox('${t.name}')">Test thử</button>
+            </div>
+          </div>`).join('')}
+      </div>
+    </div>`).join('');
+}
+function fillSandboxTemplate(){
+  const t = allTools.find(x=>x.name===$('sb-tool').value);
+  if(!t) return;
+  const sample = {};
+  const props = (t.parameters && t.parameters.properties) || {};
+  for(const [k,v] of Object.entries(props)){
+    if((t.parameters.required||[]).includes(k)){
+      sample[k] = v.enum ? v.enum[0] : (v.type==='number'||v.type==='integer' ? 1 : '');
+    }
+  }
+  $('sb-args').value = JSON.stringify(sample, null, 2);
+}
+function pickSandbox(name){
+  $('sb-tool').value = name;
+  fillSandboxTemplate();
+  window.scrollTo({top:0, behavior:'smooth'});
+}
+async function runSandbox(){
+  $('sb-out').textContent = 'Đang chạy...';
+  try{
+    const args = JSON.parse($('sb-args').value || '{}');
+    const res = await api('/api/tools/test', {
+      method:'POST',
+      body: JSON.stringify({tool_name:$('sb-tool').value, args, kids_mode:$('sb-kids').checked})
+    });
+    $('sb-out').textContent = res.text + (res.device_action ? '\n\n[device_action]\n'+JSON.stringify(res.device_action,null,2) : '');
+  }catch(e){ $('sb-out').textContent = 'Lỗi: '+e.message; }
+}
+
+async function loadFamily(){
+  const q = encodeURIComponent($('fm-search').value.trim());
+  const d = await api('/api/family?q='+q);
+  $('fm-list').innerHTML = d.memories.length ? d.memories.map(m=>`
+    <div style="border-bottom:1px solid var(--line);padding:6px 0" class="row">
+      <div style="flex:1"><span class="badge b-kid">${m.member_tag}</span> <b>${m.title}</b><div class="muted">${m.content}</div></div>
+      <button class="btn dan sm" onclick="delMem('${m.id}')">Xóa</button>
+    </div>`).join('') : '<div class="muted">Chưa có ghi nhớ.</div>';
+  $('rem-list').innerHTML = d.reminders.length ? d.reminders.map(r=>`
+    <div style="border-bottom:1px solid var(--line);padding:6px 0" class="row">
+      <div style="flex:1"><span class="badge b-warn">${r.member_tag}</span> ${r.done?'<s>':''}<b>${r.title}</b>${r.done?'</s>':''} <span class="muted">${r.due_text}</span></div>
+      <button class="btn dan sm" onclick="delRem('${r.id}')">Xóa</button>
+    </div>`).join('') : '<div class="muted">Chưa có lời nhắc.</div>';
+  $('sh-list').innerHTML = d.shopping.length ? d.shopping.map(s=>`
+    <div style="border-bottom:1px solid var(--line);padding:6px 0" class="row">
+      <div style="flex:1">${s.done?'<s>':''}${s.item} ${s.qty?`(${s.qty})`:''}${s.done?'</s>':''}</div>
+      <button class="btn dan sm" onclick="delShop('${s.id}')">Xóa</button>
+    </div>`).join('') : '<div class="muted">Danh sách trống.</div>';
+}
+async function addMemory(){
+  await api('/api/family/memories',{method:'POST',body:JSON.stringify({member_tag:$('fm-member').value,title:$('fm-title').value,content:$('fm-content').value})});
+  $('fm-title').value=''; $('fm-content').value=''; loadFamily();
+}
+async function delMem(id){ await api('/api/family/memories/'+id,{method:'DELETE'}); loadFamily(); }
+async function addReminder(){
+  await api('/api/family/reminders',{method:'POST',body:JSON.stringify({member_tag:$('rem-member').value,title:$('rem-title').value,due_text:$('rem-due').value})});
+  $('rem-title').value=''; $('rem-due').value=''; loadFamily();
+}
+async function delRem(id){ await api('/api/family/reminders/'+id,{method:'DELETE'}); loadFamily(); }
+async function addShopping(){
+  await api('/api/family/shopping',{method:'POST',body:JSON.stringify({item:$('sh-item').value,qty:$('sh-qty').value})});
+  $('sh-item').value=''; $('sh-qty').value=''; loadFamily();
+}
+async function delShop(id){ await api('/api/family/shopping/'+id,{method:'DELETE'}); loadFamily(); }
+
+async function saveSettings(){
+  await api('/api/settings',{method:'POST',body:JSON.stringify({music_server_url:$('set-music').value})});
+  testMusicHealth();
+}
+async function testMusicHealth(){
+  $('music-health-out').textContent = 'Đang kiểm tra /health...';
+  const r = await api('/api/music/health');
+  $('music-health-out').textContent = JSON.stringify(r, null, 2);
+}
+function renderUpdateStatus(st){
+  $('set-repo').value = st.github_repo || '';
+  $('btn-upd-apply').disabled = !st.app_update_available || st.updating;
+  $('btn-upd-rollback').disabled = !st.has_previous || st.updating;
+  const b = $('upd-badge');
+  if(st.app_update_available){
+    b.className = 'badge b-warn';
+    b.textContent = `Có bản mới: ${st.app_latest} (hiện tại v${st.app_version})`;
+  } else {
+    b.className = 'badge b-ok';
+    b.textContent = `Hiện tại v${st.app_version}` + (st.supervised ? ' · Supervisor OK' : ' · Chạy trực tiếp');
+  }
+  let txt = `Phiên bản hiện tại : v${st.app_version}\nBản mới nhất       : ${st.app_latest || '(chưa kiểm tra)'}\nSupervisor Auto-RB : ${st.supervised ? 'Bật' : 'Tắt (chạy qua Docker để bật)'}\nCó bản dự phòng    : ${st.has_previous ? 'Có' : 'Chưa'}`;
+  if(st.error) txt += `\nThông báo          : ${st.error}`;
+  if(st.app_release_notes) txt += `\n\n--- Ghi chú phát hành ---\n${st.app_release_notes}`;
+  $('upd-out').textContent = txt;
+}
+async function loadUpdateStatus(){
+  try{ renderUpdateStatus(await api('/api/updates/status')); }catch(e){}
+}
+async function saveRepo(){
+  await api('/api/settings',{method:'POST',body:JSON.stringify({github_repo:$('set-repo').value})});
+  checkUpdates();
+}
+async function checkUpdates(){
+  $('upd-out').textContent = 'Đang kiểm tra GitHub Releases...';
+  renderUpdateStatus(await api('/api/updates/check', {method:'POST'}));
+}
+async function waitReconnect(){
+  $('upd-out').textContent += '\nĐang khởi động lại server, vui lòng chờ...';
+  for(let i=0;i<25;i++){
+    await new Promise(r=>setTimeout(r, 1500));
+    try{
+      const r = await fetch('/health');
+      if(r.ok){ window.location.reload(); return; }
+    }catch(_){}
+  }
+  $('upd-out').textContent += '\nHãy bấm F5 để tải lại trang.';
+}
+async function applyAppUpdate(){
+  if(!confirm('Tải bản mới, kiểm tra SHA-256 + self-test và khởi động lại Portal?')) return;
+  $('upd-out').textContent = 'Đang tải gói cập nhật, kiểm tra SHA-256 và chạy self-test...';
+  const r = await api('/api/updates/app', {method:'POST'});
+  $('upd-out').textContent = JSON.stringify(r, null, 2);
+  if(r.ok && r.restarting) waitReconnect();
+}
+async function rollbackApp(){
+  if(!confirm('Khôi phục về phiên bản trước đó và khởi động lại?')) return;
+  const r = await api('/api/updates/rollback', {method:'POST'});
+  $('upd-out').textContent = JSON.stringify(r, null, 2);
+  if(r.ok && r.restarting) waitReconnect();
+}
+async function loadLogs(){
+  const d = await api('/api/logs?limit=60');
+  $('logs-tbody').innerHTML = d.logs.map(l=>`
+    <tr>
+      <td class="muted">${l.created_at}</td>
+      <td>${l.device_id} <span class="badge b-kid">${l.gateway}</span></td>
+      <td><b>${l.tool_name}</b></td>
+      <td><span class="badge ${l.ok?'b-ok':'b-bad'}">${l.ok?'OK':'ERR'} (${l.latency_ms}ms)</span></td>
+      <td class="muted">${l.summary}</td>
+    </tr>`).join('');
+}
+boot();
+</script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+"""Standard MCP JSON-RPC 2.0 over HTTP (/mcp) for Claude, n8n, Flutter & future clients."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Request, Response
+
+from app.gateways.xiaozhi_wss import handle_mcp_jsonrpc
+from app.security import resolve_client_device
+
+router = APIRouter(tags=["standard_mcp"])
+
+
+@router.post("/mcp")
+async def mcp_endpoint(request: Request) -> Response:
+    settings = request.app.state.settings
+    db = request.app.state.db
+    registry = request.app.state.registry
+    device = resolve_client_device(request, settings, db)
+
+    payload: dict[str, Any] = await request.json()
+    resp = await handle_mcp_jsonrpc(
+        payload=payload,
+        device=device,
+        registry=registry,
+        db=db,
+        settings=settings,
+        gateway="mcp_http",
+    )
+    if resp is None:
+        return Response(status_code=204)
+    import json
+
+    return Response(
+        content=json.dumps(resp, ensure_ascii=False),
+        media_type="application/json; charset=utf-8",
+    )
