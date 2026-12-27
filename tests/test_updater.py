@@ -121,18 +121,18 @@ def test_updater_check_verify_stage_and_reject_bad_hash_or_selftest(tmp_path: Pa
     updater = AppUpdater(settings=cfg, db=db, on_restart=lambda: restarted.append(True))
 
     bundle_ok = tmp_path / "src_ok.tar.gz"
-    sha_ok = _build_minimal_bundle(bundle_ok, version="0.2.0", selftest_ok=True)
+    sha_ok = _build_minimal_bundle(bundle_ok, version="9.2.0", selftest_ok=True)
     bundle_bad_test = tmp_path / "src_bad_test.tar.gz"
-    sha_bad_test = _build_minimal_bundle(bundle_bad_test, version="0.2.1", selftest_ok=False)
+    sha_bad_test = _build_minimal_bundle(bundle_bad_test, version="9.2.1", selftest_ok=False)
 
     fake_release = {
-        "tag_name": "v0.2.0",
+        "tag_name": "v9.2.0",
         "body": "Bản phát hành thử nghiệm",
-        "html_url": "https://github.com/vitinhthanhphat-png/family-mcp-portal/releases/tag/v0.2.0",
+        "html_url": "https://github.com/vitinhthanhphat-png/family-mcp-portal/releases/tag/v9.2.0",
         "assets": [
             {
                 "name": BUNDLE_ASSET_NAME,
-                "browser_download_url": "https://github.com/vitinhthanhphat-png/family-mcp-portal/releases/download/v0.2.0/family-mcp-portal-bundle.tar.gz",
+                "browser_download_url": "https://github.com/vitinhthanhphat-png/family-mcp-portal/releases/download/v9.2.0/family-mcp-portal-bundle.tar.gz",
             },
             {
                 "name": SUMS_ASSET_NAME,
@@ -149,7 +149,7 @@ def test_updater_check_verify_stage_and_reject_bad_hash_or_selftest(tmp_path: Pa
     # 1. Check updates detects newer version
     chk = asyncio.run(updater.check_updates())
     assert chk["ok"] is True
-    assert chk["app_latest"] == "v0.2.0"
+    assert chk["app_latest"] == "v9.2.0"
     assert chk["app_update_available"] is True
 
     # 2. Tampered SHA-256 MUST abort without staging
@@ -191,9 +191,9 @@ def test_updater_check_verify_stage_and_reject_bad_hash_or_selftest(tmp_path: Pa
     updater._download_checked = _dl_valid  # type: ignore[method-assign]
     ok_res = asyncio.run(updater.apply_update())
     assert ok_res["ok"] is True
-    assert ok_res["target_version"] == "v0.2.0"
+    assert ok_res["target_version"] == "v9.2.0"
     assert ok_res["restarting"] is True
-    assert (updater.staged_dir / "app" / "__init__.py").read_text(encoding="utf-8").strip() == '__version__ = "0.2.0"'
+    assert (updater.staged_dir / "app" / "__init__.py").read_text(encoding="utf-8").strip() == '__version__ = "9.2.0"'
     db.close()
 
 

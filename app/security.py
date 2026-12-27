@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -11,6 +12,7 @@ import os
 import re
 import secrets
 import socket
+import struct
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -29,15 +31,31 @@ SESSION_COOKIE_NAME = "fmp_session"
 audit_logger = logging.getLogger("family_mcp.audit")
 
 _MEMBER_TAG_RE = re.compile(r"^[a-z0-9_]{1,24}$")
+_ANDROID_PKG_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$")
 _HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
 _SINGLE_LABEL_HOST_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+VALID_DEVICE_ROLES = frozenset({"child", "shared", "parent"})
+_WEAK_PINS = frozenset(
+    {
+        "000000", "111111", "222222", "333333", "444444",
+        "555555", "666666", "777777", "888888", "999999",
+        "123456", "654321", "012345", "543210", "123123", "121212",
+    }
+)
 
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(token=)([^&\s'\"<>]+)"), r"\1***"),
     (re.compile(r"(/k/)([^/\s'\"<>?]+)"), r"\1***"),
     (re.compile(r"(?i)(Bearer\s+)(\S+)"), r"\1***"),
+    (re.compile(r"(?i)(Basic\s+)([A-Za-z0-9+/=]{6,})"), r"\1***"),
+    (re.compile(r"(://)([^:/@\s]+):([^/@\s]+)(@)"), r"\1***:***\4"),
+    (re.compile(r"\bbot\d{6,15}:[A-Za-z0-9_-]{20,}\b"), "bot***"),
+    (re.compile(r"\b\d{8,15}:[A-Za-z0-9_-]{30,}\b"), "***:***"),
     (re.compile(r"(?i)(X-Admin-Password\s*:\s*)(\S+)"), r"\1***"),
     (re.compile(r"(?i)(X-API-Key\s*:\s*)(\S+)"), r"\1***"),
+    (re.compile(r"(?i)(X-Telegram-Bot-Api-Secret-Token\s*:\s*)(\S+)"), r"\1***"),
+    (re.compile(r"(?i)(X-Agent-Token\s*:\s*)(\S+)"), r"\1***"),
+    (re.compile(r"(?i)((?:parent_pin|pin|totp|pairing_code)\s*[=:]\s*)([^\s,&'\"}\]]+)"), r"\1***"),
     (re.compile(r"(?i)(fmp_(?:session|admin)=)([^;\s'\"]+)"), r"\1***"),
     (re.compile(r"\bfmp_(?!session\b|admin\b)[A-Za-z0-9_-]+"), "fmp_***"),
 )
@@ -143,6 +161,188 @@ def validate_member_tag(tag: str) -> str:
     if not _MEMBER_TAG_RE.match(cleaned):
         raise ValueError("Nhãn thành viên chỉ chấp nhận 1–24 ký tự thường a-z, số 0-9 và dấu gạch dưới (_).")
     return cleaned
+
+
+def validate_device_role(role: str) -> str:
+    """Validate device privilege role (child | shared | parent) for SEC-19."""
+    cleaned = (role or "shared").strip().lower()
+    if cleaned not in VALID_DEVICE_ROLES:
+        raise ValueError("Vai trò thiết bị phải là: child, shared hoặc parent.")
+    return cleaned
+
+
+def validate_android_package(pkg: str) -> str:
+    """Strict allowlist validator for Android package identifiers (SEC-21)."""
+    cleaned = (pkg or "").strip()
+    if not cleaned or len(cleaned) > 128 or not _ANDROID_PKG_RE.match(cleaned):
+        raise ValueError("Tên gói ứng dụng Android không hợp lệ.")
+    return cleaned
+
+
+def validate_lan_adb_target(
+    ip: str,
+    port: int = 5555,
+    *,
+    allowed_ports: tuple[int, ...] = (5555,),
+    adb_enabled: bool = True,
+    block_private: bool = False,
+) -> tuple[str, int]:
+    """
+    Strictly validate an ADB-over-LAN target (SEC-21):
+    - Fail-closed if ADB is disabled or BLOCK_PRIVATE_UPSTREAMS=1.
+    - Accepts ONLY RFC1918 IPv4 literals (no hostnames -> zero DNS rebinding, no IPv6/loopback/metadata/public IPs).
+    - Enforces port pinning against allowed_ports (default 5555 only).
+    """
+    if not adb_enabled or block_private:
+        raise ValueError("ADB-over-LAN đang bị khóa (ADB_ENABLED=0 hoặc BLOCK_PRIVATE_UPSTREAMS=1).")
+    raw_ip = (ip or "").strip()
+    if not raw_ip or any(ch.isspace() or ord(ch) < 32 for ch in raw_ip):
+        raise ValueError("Địa chỉ IP LAN của Android TV không hợp lệ.")
+    if ":" in raw_ip or "/" in raw_ip:
+        raise ValueError("ADB-over-LAN chỉ chấp nhận địa chỉ IPv4 LAN (RFC1918).")
+    try:
+        ip_obj = ipaddress.IPv4Address(raw_ip)
+    except ValueError as exc:
+        raise ValueError("ADB-over-LAN chỉ chấp nhận IPv4 nội bộ thuần (không chấp nhận hostname/IP công cộng).") from exc
+    if any(ip_obj in net for net in _ALWAYS_BLOCKED_OUTBOUND_V4):
+        raise ValueError("Địa chỉ IP đích bị chặn vì lý do bảo mật (SSRF).")
+    if not any(ip_obj in net for net in _PRIVATE_OUTBOUND_V4):
+        raise ValueError("ADB-over-LAN chỉ cho phép địa chỉ mạng nội bộ RFC1918 (10.x, 172.16-31.x, 192.168.x).")
+    try:
+        port_int = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Cổng ADB không hợp lệ.") from exc
+    valid_ports = tuple(allowed_ports) if allowed_ports else (5555,)
+    if port_int not in valid_ports:
+        allowed_str = ", ".join(str(p) for p in valid_ports)
+        raise ValueError(f"Cổng ADB {port_int} không nằm trong danh sách cho phép ({allowed_str}).")
+    return str(ip_obj), port_int
+
+
+def hash_parent_pin(pin: str) -> str:
+    """Hash a 6-12 digit Parent PIN using stdlib scrypt with a random 16-byte salt (SEC-19)."""
+    cleaned = (pin or "").strip()
+    if not cleaned.isdigit() or not (6 <= len(cleaned) <= 12):
+        raise ValueError("Mã PIN phụ huynh phải gồm 6 đến 12 chữ số.")
+    if cleaned in _WEAK_PINS or len(set(cleaned)) == 1:
+        raise ValueError("Mã PIN quá đơn giản (tránh 000000, 123456 hoặc số lặp giống nhau).")
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(cleaned.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def verify_parent_pin(pin: str, stored: str) -> bool:
+    """Constant-time verification of a Parent PIN against a scrypt hash."""
+    cleaned = (pin or "").strip()
+    if not cleaned or not stored or not stored.startswith("scrypt$"):
+        return False
+    parts = stored.split("$")
+    if len(parts) != 3:
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+        expected = bytes.fromhex(parts[2])
+    except ValueError:
+        return False
+    if len(salt) < 8 or len(expected) != 32:
+        return False
+    dk = hashlib.scrypt(cleaned.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return hmac.compare_digest(dk, expected)
+
+
+def generate_totp_secret() -> str:
+    """Generate a 160-bit Base32 RFC 6238 TOTP secret (no padding)."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def compute_totp_code(secret_b32: str, step: int) -> str:
+    """Compute 6-digit RFC 6238 HMAC-SHA1 TOTP code for a given 30s counter step."""
+    cleaned = (secret_b32 or "").strip().upper().replace(" ", "")
+    pad = "=" * ((8 - len(cleaned) % 8) % 8)
+    key = base64.b32decode(cleaned + pad, casefold=True)
+    msg = struct.pack(">Q", int(step))
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return f"{code_int % 1_000_000:06d}"
+
+
+def verify_totp_code(
+    secret_b32: str,
+    code: str,
+    *,
+    now_ts: int | None = None,
+    window: int = 1,
+) -> int | None:
+    """Verify a 6-digit TOTP code within +-window steps; returns matched step int or None."""
+    cleaned = (code or "").strip().replace(" ", "")
+    if not cleaned.isdigit() or len(cleaned) != 6 or not secret_b32:
+        return None
+    base_step = (int(time.time()) if now_ts is None else int(now_ts)) // 30
+    try:
+        for delta in range(-window, window + 1):
+            step = base_step + delta
+            if step < 0:
+                continue
+            if hmac.compare_digest(compute_totp_code(secret_b32, step), cleaned):
+                return step
+    except Exception:
+        return None
+    return None
+
+
+def _derive_at_rest_keys(settings: Settings) -> tuple[bytes, bytes]:
+    master = _load_or_create_session_key(settings)
+    enc_key = hmac.new(master, b"fmp-secret-enc-v1", hashlib.sha256).digest()
+    mac_key = hmac.new(master, b"fmp-secret-mac-v1", hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _sha256_ctr_stream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hmac.new(enc_key, nonce + struct.pack(">I", counter), hashlib.sha256).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_stored_secret(settings: Settings, plaintext: str) -> str:
+    """Authenticate-encrypt a secret for SQLite storage using stdlib HMAC-SHA256 CTR + EtM (SEC-20)."""
+    if not plaintext:
+        return ""
+    enc_key, mac_key = _derive_at_rest_keys(settings)
+    nonce = secrets.token_bytes(16)
+    pt = plaintext.encode("utf-8")
+    stream = _sha256_ctr_stream(enc_key, nonce, len(pt))
+    ct = bytes(a ^ b for a, b in zip(pt, stream))
+    tag = hmac.new(mac_key, b"enc_v1:" + nonce + ct, hashlib.sha256).digest()
+    return f"enc_v1${nonce.hex()}${ct.hex()}${tag.hex()}"
+
+
+def decrypt_stored_secret(settings: Settings, stored: str) -> str:
+    """Verify MAC and decrypt an at-rest secret stored by encrypt_stored_secret()."""
+    if not stored:
+        return ""
+    if not stored.startswith("enc_v1$"):
+        return ""
+    parts = stored.split("$")
+    if len(parts) != 4:
+        return ""
+    try:
+        nonce = bytes.fromhex(parts[1])
+        ct = bytes.fromhex(parts[2])
+        tag = bytes.fromhex(parts[3])
+    except ValueError:
+        return ""
+    enc_key, mac_key = _derive_at_rest_keys(settings)
+    expected = hmac.new(mac_key, b"enc_v1:" + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        return ""
+    stream = _sha256_ctr_stream(enc_key, nonce, len(ct))
+    pt = bytes(a ^ b for a, b in zip(ct, stream))
+    return pt.decode("utf-8", errors="strict")
 
 
 def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:

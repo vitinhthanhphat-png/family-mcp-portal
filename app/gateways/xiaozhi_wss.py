@@ -25,6 +25,7 @@ from app.security import redact_secrets, validate_outbound_url
 logger = logging.getLogger("family_mcp.xiaozhi_wss")
 
 MAX_WSS_MESSAGE_BYTES = 262144  # 256 KB
+XIAOZHI_TOOLS_MAX_BYTES = 65536  # Return all tools in 1 frame (like mcp.bonion.io.vn)
 
 
 @dataclass
@@ -41,6 +42,7 @@ async def handle_mcp_jsonrpc(
     db: Database,
     settings: Settings,
     gateway: str = "xiaozhi_wss",
+    parental: Any = None,
 ) -> dict[str, Any] | None:
     """
     Handle one MCP JSON-RPC 2.0 request (shared by both XiaoZhi WSS and Standard /mcp HTTP).
@@ -62,7 +64,7 @@ async def handle_mcp_jsonrpc(
             "id": req_id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": True}},
                 "serverInfo": {"name": "family-mcp-portal", "version": __version__},
             },
         }
@@ -73,7 +75,7 @@ async def handle_mcp_jsonrpc(
             enabled_packs=device.get("enabled_packs"),
             kids_mode=bool(device.get("kids_mode", False)),
             cursor=cursor,
-            max_bytes=7500,
+            max_bytes=XIAOZHI_TOOLS_MAX_BYTES,
         )
         res: dict[str, Any] = {"tools": tools}
         if next_cursor:
@@ -92,6 +94,9 @@ async def handle_mcp_jsonrpc(
             gateway=gateway,
             kids_mode=bool(device.get("kids_mode", False)),
             active_member=str(device.get("active_member") or "chung"),
+            device_role=str(device.get("device_role") or "shared"),
+            auth_scope=str(device.get("auth_scope") or gateway),
+            parental=parental,
         )
         result = await registry.execute(
             tool_name=name,
@@ -121,12 +126,16 @@ async def handle_mcp_jsonrpc(
 class XiaoZhiWssManager:
     """Supervises one background reconnect loop per registered `xiaozhi_wss` device."""
 
-    def __init__(self, db: Database, registry: PluginRegistry, settings: Settings) -> None:
+    def __init__(self, db: Database, registry: PluginRegistry, settings: Settings, parental: Any = None) -> None:
         self.db = db
         self.registry = registry
         self.settings = settings
+        self.parental = parental
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._status: dict[str, ConnectionStatus] = {}
+        self._sockets: dict[str, Any] = {}
+        self._envelope_mode: dict[str, str] = {}
+        self._session_ids: dict[str, Any] = {}
         self._running = False
 
     async def start_all(self) -> None:
@@ -158,7 +167,37 @@ class XiaoZhiWssManager:
         task = self._tasks.pop(device_id, None)
         if task:
             task.cancel()
+        self._sockets.pop(device_id, None)
+        self._envelope_mode.pop(device_id, None)
+        self._session_ids.pop(device_id, None)
         self._status[device_id] = ConnectionStatus(state="offline", updated_at=utc_now_iso())
+
+    async def notify_tools_changed(self, device_id: str, reconnect_on_error: bool = True) -> bool:
+        """Push MCP notifications/tools/list_changed to active XiaoZhi WSS (or softly reconnect)."""
+        ws = self._sockets.get(device_id)
+        notif: dict[str, Any] = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        if ws is not None:
+            try:
+                mode = self._envelope_mode.get(device_id, "direct")
+                if mode == "mcp":
+                    payload: dict[str, Any] = {"type": "mcp", "payload": notif}
+                    sid = self._session_ids.get(device_id)
+                    if sid is not None:
+                        payload["session_id"] = sid
+                else:
+                    payload = notif
+                await ws.send(json.dumps(payload, ensure_ascii=False))
+                logger.info("Sent notifications/tools/list_changed to XiaoZhi device %s", device_id)
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "Failed sending notifications/tools/list_changed to %s (%s); reconnecting",
+                    device_id,
+                    redact_secrets(str(exc))[:120],
+                )
+        if reconnect_on_error and self._running:
+            self.ensure_device_task(device_id)
+        return False
 
     def get_status(self, device_id: str) -> dict[str, str]:
         st = self._status.get(device_id) or ConnectionStatus()
@@ -198,33 +237,54 @@ class XiaoZhiWssManager:
                     max_size=MAX_WSS_MESSAGE_BYTES,
                 ) as ws:
                     backoff = 2.0
+                    self._sockets[device_id] = ws
                     self._status[device_id] = ConnectionStatus(state="online", last_error="", updated_at=utc_now_iso())
                     logger.info("Connected XiaoZhi MCP WSS for %s (%s)", dev["name"], device_id)
-                    async for raw in ws:
-                        # Reload device config dynamically so pack/kids_mode toggles take effect immediately!
-                        latest_dev = self.db.get_device(device_id) or dev
-                        try:
-                            msg = json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(msg, dict):
-                            continue
-                        # Handle both direct JSON-RPC and XiaoZhi envelope {"type":"mcp","payload":{...}}
-                        if msg.get("type") == "mcp" and isinstance(msg.get("payload"), dict):
-                            resp = await handle_mcp_jsonrpc(
-                                msg["payload"], latest_dev, self.registry, self.db, self.settings, gateway="xiaozhi_wss"
-                            )
-                            if resp is not None:
-                                envelope = {"type": "mcp", "payload": resp}
+                    try:
+                        async for raw in ws:
+                            # Reload device config dynamically so pack/kids_mode toggles take effect immediately!
+                            latest_dev = self.db.get_device(device_id) or dev
+                            try:
+                                msg = json.loads(raw)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(msg, dict):
+                                continue
+                            # Handle both direct JSON-RPC and XiaoZhi envelope {"type":"mcp","payload":{...}}
+                            if msg.get("type") == "mcp" and isinstance(msg.get("payload"), dict):
+                                self._envelope_mode[device_id] = "mcp"
                                 if "session_id" in msg:
-                                    envelope["session_id"] = msg["session_id"]
-                                await ws.send(json.dumps(envelope, ensure_ascii=False))
-                        elif "jsonrpc" in msg or "method" in msg:
-                            resp = await handle_mcp_jsonrpc(
-                                msg, latest_dev, self.registry, self.db, self.settings, gateway="xiaozhi_wss"
-                            )
-                            if resp is not None:
-                                await ws.send(json.dumps(resp, ensure_ascii=False))
+                                    self._session_ids[device_id] = msg["session_id"]
+                                resp = await handle_mcp_jsonrpc(
+                                    msg["payload"],
+                                    latest_dev,
+                                    self.registry,
+                                    self.db,
+                                    self.settings,
+                                    gateway="xiaozhi_wss",
+                                    parental=self.parental,
+                                )
+                                if resp is not None:
+                                    envelope = {"type": "mcp", "payload": resp}
+                                    if "session_id" in msg:
+                                        envelope["session_id"] = msg["session_id"]
+                                    await ws.send(json.dumps(envelope, ensure_ascii=False))
+                            elif "jsonrpc" in msg or "method" in msg:
+                                self._envelope_mode[device_id] = "direct"
+                                resp = await handle_mcp_jsonrpc(
+                                    msg,
+                                    latest_dev,
+                                    self.registry,
+                                    self.db,
+                                    self.settings,
+                                    gateway="xiaozhi_wss",
+                                    parental=self.parental,
+                                )
+                                if resp is not None:
+                                    await ws.send(json.dumps(resp, ensure_ascii=False))
+                    finally:
+                        if self._sockets.get(device_id) is ws:
+                            self._sockets.pop(device_id, None)
             except asyncio.CancelledError:
                 self._status[device_id] = ConnectionStatus(state="offline", updated_at=utc_now_iso())
                 raise

@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
@@ -22,7 +23,10 @@ from app.db import Database
 from app.gateways.gemini_api import router as gemini_router
 from app.gateways.mcp_http import router as mcp_router
 from app.gateways.xiaozhi_wss import XiaoZhiWssManager
+from app.parental.scheduler import ParentalScheduler
+from app.parental.service import ParentalService
 from app.plugins import register_all_packs
+from app.routes.parental_api import router as parental_router
 from app.routes.portal_api import router as portal_router
 from app.security import (
     AuthRateLimiter,
@@ -34,7 +38,9 @@ from app.security import (
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("family_mcp.main")
 
-WEB_INDEX = Path(__file__).parent / "web" / "index.html"
+WEB_DIR = Path(__file__).parent / "web"
+WEB_INDEX = WEB_DIR / "index.html"
+WEB_STATIC_DIR = WEB_DIR / "static"
 MAX_HTTP_BODY_BYTES = 256 * 1024  # 256 KB
 
 
@@ -136,6 +142,7 @@ class SecurityHeadersMiddleware:
             or path == "/v1"
             or path.startswith("/v1/")
         )
+        is_static_path = path.startswith("/static/")
         add_hsts = self._is_https_scope(scope)
 
         async def send_with_headers(message: Message) -> None:
@@ -154,6 +161,8 @@ class SecurityHeadersMiddleware:
                 _add(b"permissions-policy", b"camera=(), microphone=(), geolocation=()")
                 if is_no_store_path:
                     _add(b"cache-control", b"no-store")
+                elif is_static_path:
+                    _add(b"cache-control", b"no-cache")
                 if add_hsts:
                     _add(b"strict-transport-security", b"max-age=31536000; includeSubDomains")
 
@@ -174,7 +183,9 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
     db = Database(cfg.db_path)
     registry = PluginRegistry()
     register_all_packs(registry)
-    wss_mgr = XiaoZhiWssManager(db=db, registry=registry, settings=cfg)
+    parental = ParentalService(db=db, settings=cfg)
+    parental_scheduler = ParentalScheduler(parental)
+    wss_mgr = XiaoZhiWssManager(db=db, registry=registry, settings=cfg, parental=parental)
     on_restart = (lambda: os._exit(RESTART_EXIT_CODE)) if os.environ.get("FMP_SUPERVISED") == "1" else None
     updater = AppUpdater(settings=cfg, db=db, on_restart=on_restart)
 
@@ -182,10 +193,14 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
     async def lifespan(app: FastAPI):
         if start_wss:
             await wss_mgr.start_all()
+            await parental.telegram.start()
+            await parental_scheduler.start()
         try:
             yield
         finally:
             if start_wss:
+                await parental_scheduler.stop()
+                await parental.telegram.stop()
                 await wss_mgr.stop_all()
             db.close()
 
@@ -201,6 +216,8 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
     app.state.settings = cfg
     app.state.db = db
     app.state.registry = registry
+    app.state.parental = parental
+    app.state.parental_scheduler = parental_scheduler
     app.state.wss_mgr = wss_mgr
     app.state.updater = updater
     app.state.rate_limiter = AuthRateLimiter()
@@ -225,7 +242,11 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def index() -> HTMLResponse:
         nonce = secrets.token_urlsafe(16)
-        html = WEB_INDEX.read_text(encoding="utf-8").replace("__CSP_NONCE__", nonce)
+        html = (
+            WEB_INDEX.read_text(encoding="utf-8")
+            .replace("__CSP_NONCE__", nonce)
+            .replace("__APP_VERSION__", __version__)
+        )
         csp = (
             f"default-src 'self'; "
             f"script-src 'self' 'nonce-{nonce}'; "
@@ -245,7 +266,11 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
             },
         )
 
+    if WEB_STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(WEB_STATIC_DIR), html=False), name="static")
+
     app.include_router(portal_router)
+    app.include_router(parental_router)
     app.include_router(gemini_router)
     app.include_router(mcp_router)
     return app

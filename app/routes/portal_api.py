@@ -24,6 +24,7 @@ from app.security import (
     is_misconfigured_public_mode,
     is_private_source_ip,
     redact_secrets,
+    validate_device_role,
     validate_member_tag,
     validate_outbound_url,
     verify_admin_request,
@@ -44,6 +45,7 @@ class DeviceCreateBody(BaseModel):
     enabled_packs: list[str] | None = Field(default=None, max_length=20)
     kids_mode: bool = False
     active_member: str = Field("chung", max_length=24)
+    device_role: str = Field("shared", max_length=16)
 
 
 class DeviceUpdateBody(BaseModel):
@@ -52,6 +54,7 @@ class DeviceUpdateBody(BaseModel):
     enabled_packs: list[str] | None = Field(default=None, max_length=20)
     kids_mode: bool | None = None
     active_member: str | None = Field(default=None, max_length=24)
+    device_role: str | None = Field(default=None, max_length=16)
 
 
 class SandboxTestBody(BaseModel):
@@ -118,6 +121,7 @@ def _public_device(
         "enabled_packs": list(dev.get("enabled_packs") or []),
         "kids_mode": bool(dev.get("kids_mode", False)),
         "active_member": str(dev.get("active_member") or "chung"),
+        "device_role": str(dev.get("device_role") or ("child" if dev.get("kids_mode") else "shared")),
         "created_at": str(dev.get("created_at") or ""),
         "updated_at": str(dev.get("updated_at") or ""),
     }
@@ -244,12 +248,17 @@ async def api_overview(request: Request) -> dict[str, Any]:
     devices = db.list_devices()
     online = sum(1 for d in devices if d["kind"] == "xiaozhi_wss" and wss_mgr.get_status(d["id"])["state"] == "online")
     music_url = db.get_setting("music_server_url", "").strip() or settings.music_server_url
+    parental_svc = getattr(request.app.state, "parental", None)
+    p_children = len(parental_svc.store.list_children()) if parental_svc is not None else 0
+    p_pending = len(parental_svc.store.list_time_requests("pending", 50)) if parental_svc is not None else 0
     return {
         "version": __version__,
         "tool_count": len(registry.list_all_tools()),
         "pack_count": len(registry.list_packs()),
         "device_count": len(devices),
         "xiaozhi_online": online,
+        "parental_children": p_children,
+        "parental_pending_requests": p_pending,
         "admin_protected": bool(settings.admin_password),
         "public_base_url": settings.public_base_url,
         "music_server_url": _mask_music_url(music_url),
@@ -294,6 +303,10 @@ async def api_create_device(body: DeviceCreateBody, request: Request) -> dict[st
 
     packs = _validate_packs_or_400(body.enabled_packs, request)
     member = _validate_member_or_400(body.active_member)
+    try:
+        role = validate_device_role(body.device_role)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     db = request.app.state.db
     wss_mgr = request.app.state.wss_mgr
@@ -305,6 +318,7 @@ async def api_create_device(body: DeviceCreateBody, request: Request) -> dict[st
             enabled_packs=packs,
             kids_mode=body.kids_mode,
             active_member=member,
+            device_role=role,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -343,12 +357,20 @@ async def api_update_device(device_id: str, body: DeviceUpdateBody, request: Req
         patch["kids_mode"] = body.kids_mode
     if body.active_member is not None:
         patch["active_member"] = _validate_member_or_400(body.active_member)
+    if body.device_role is not None:
+        try:
+            patch["device_role"] = validate_device_role(body.device_role)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     updated = db.update_device(device_id, **patch)
     if not updated:
         raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị")
-    if updated["kind"] == "xiaozhi_wss" and "wss_url" in patch:
-        wss_mgr.ensure_device_task(device_id)
+    if updated["kind"] == "xiaozhi_wss":
+        if "wss_url" in patch:
+            wss_mgr.ensure_device_task(device_id)
+        elif "kids_mode" in patch or "enabled_packs" in patch:
+            await wss_mgr.notify_tools_changed(device_id)
     audit_log(
         "device_updated",
         device_id=device_id,
@@ -409,6 +431,9 @@ async def api_test_tool(body: SandboxTestBody, request: Request) -> dict[str, An
         gateway="sandbox",
         kids_mode=body.kids_mode,
         active_member=member,
+        device_role="child" if body.kids_mode else "parent",
+        auth_scope="sandbox",
+        parental=getattr(request.app.state, "parental", None),
     )
     res = await request.app.state.registry.execute(body.tool_name, body.args, ctx)
     return {"ok": res.ok, "text": res.text, "data": res.data, "device_action": res.device_action}

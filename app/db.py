@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hmac
 import json
@@ -13,10 +14,10 @@ import sqlite3
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 from app.core.vietnamese import remove_diacritics
-from app.security import hash_device_token, make_token_preview
+from app.security import hash_device_token, make_token_preview, validate_device_role
 
 DEFAULT_PACKS = ["vietnam_life", "study_stem", "family_hub", "kids_media"]
 
@@ -51,6 +52,18 @@ class Database:
         with self._lock:
             self._conn.close()
 
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[sqlite3.Cursor]:
+        """Thread-safe shared SQLite transaction context for modular domain stores."""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                yield cur
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
     def _harden_db_permissions(self) -> None:
         if os.name != "posix":
             return
@@ -66,6 +79,7 @@ class Database:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA busy_timeout=5000;")
             cur.execute("PRAGMA foreign_keys=ON;")
             cur.executescript(
                 """
@@ -159,6 +173,8 @@ class Database:
             cur.execute("ALTER TABLE devices ADD COLUMN device_token_hash TEXT NOT NULL DEFAULT ''")
         if "token_preview" not in cols:
             cur.execute("ALTER TABLE devices ADD COLUMN token_preview TEXT NOT NULL DEFAULT ''")
+        if "device_role" not in cols:
+            cur.execute("ALTER TABLE devices ADD COLUMN device_role TEXT NOT NULL DEFAULT 'shared'")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(device_token_hash)")
 
         rows = cur.execute(
@@ -199,6 +215,11 @@ class Database:
 
     # ----- Devices -----
     def _row_to_device(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        role = str(row["device_role"]) if "device_role" in keys and row["device_role"] else "shared"
+        kids = bool(row["kids_mode"])
+        if kids:
+            role = "child"
         return {
             "id": row["id"],
             "name": row["name"],
@@ -206,8 +227,9 @@ class Database:
             "wss_url": row["wss_url"],
             "device_token_preview": row["token_preview"],
             "enabled_packs": json.loads(row["enabled_packs_json"]),
-            "kids_mode": bool(row["kids_mode"]),
+            "kids_mode": kids,
             "active_member": row["active_member"],
+            "device_role": role,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -246,6 +268,7 @@ class Database:
         enabled_packs: list[str] | None = None,
         kids_mode: bool = False,
         active_member: str = "chung",
+        device_role: str = "shared",
     ) -> dict[str, Any]:
         now = utc_now_iso()
         dev_id = f"dev_{uuid.uuid4().hex[:10]}"
@@ -253,14 +276,15 @@ class Database:
         tok_hash = hash_device_token(raw_token)
         preview = make_token_preview(raw_token)
         packs = enabled_packs if enabled_packs is not None else list(DEFAULT_PACKS)
+        role = "child" if kids_mode else validate_device_role(device_role)
         with self._lock:
             count = self._conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
             if count >= MAX_DEVICES:
                 raise ValueError(f"Đã đạt giới hạn tối đa {MAX_DEVICES} thiết bị.")
             self._conn.execute(
                 "INSERT INTO devices(id, name, kind, wss_url, device_token, device_token_hash, token_preview, "
-                "enabled_packs_json, kids_mode, active_member, created_at, updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "enabled_packs_json, kids_mode, active_member, device_role, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     dev_id,
                     name.strip() or "Thiết bị mới",
@@ -272,6 +296,7 @@ class Database:
                     json.dumps(packs),
                     1 if kids_mode else 0,
                     active_member.strip() or "chung",
+                    role,
                     now,
                     now,
                 ),
@@ -311,12 +336,13 @@ class Database:
         packs = fields.get("enabled_packs", existing["enabled_packs"])
         kids_mode = bool(fields.get("kids_mode", existing["kids_mode"]))
         active_member = str(fields.get("active_member", existing["active_member"])).strip() or "chung"
+        role = "child" if kids_mode else validate_device_role(str(fields.get("device_role", existing.get("device_role", "shared"))))
         now = utc_now_iso()
         with self._lock:
             self._conn.execute(
                 "UPDATE devices SET name=?, wss_url=?, enabled_packs_json=?, kids_mode=?, "
-                "active_member=?, updated_at=? WHERE id=?",
-                (name, wss_url, json.dumps(list(packs)), 1 if kids_mode else 0, active_member, now, device_id),
+                "active_member=?, device_role=?, updated_at=? WHERE id=?",
+                (name, wss_url, json.dumps(list(packs)), 1 if kids_mode else 0, active_member, role, now, device_id),
             )
             self._conn.commit()
         return self.get_device(device_id)

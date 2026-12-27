@@ -19,6 +19,9 @@ class ToolContext:
     gateway: str = "sandbox"
     kids_mode: bool = False
     active_member: str = "chung"
+    device_role: str = "shared"
+    auth_scope: str = "sandbox"
+    parental: Any = None
 
     def music_server_url(self) -> str:
         override = self.db.get_setting("music_server_url", "").strip()

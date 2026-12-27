@@ -29,6 +29,16 @@ services:
       - BLOCK_PRIVATE_UPSTREAMS=${BLOCK_PRIVATE_UPSTREAMS:-0}
       - ALLOW_QUERY_TOKEN=${ALLOW_QUERY_TOKEN:-0}
       - ENABLE_DOCS=${ENABLE_DOCS:-0}
+      - ADGUARD_URL=${ADGUARD_URL:-}
+      - ADGUARD_USERNAME=${ADGUARD_USERNAME:-}
+      - ADGUARD_PASSWORD=${ADGUARD_PASSWORD:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_ALLOWED_CHAT_IDS=${TELEGRAM_ALLOWED_CHAT_IDS:-}
+      - ADB_ENABLED=${ADB_ENABLED:-1}
+      - ADB_ALLOWED_PORTS=${ADB_ALLOWED_PORTS:-5555}
+      - PARENTAL_RETENTION_DAYS=${PARENTAL_RETENTION_DAYS:-30}
+      - PARENTAL_DAILY_REPORT_HHMM=${PARENTAL_DAILY_REPORT_HHMM:-21:00}
+      - ALLOW_VOICE_PIN=${ALLOW_VOICE_PIN:-0}
     logging:
       driver: "json-file"
       options:
@@ -56,6 +66,44 @@ services:
       - DATA_DIR=/data
       - MUSIC_DIR=/data/music
       - MAX_STREAMS=6
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Optional sidecar: AdGuard Home Network Shield (Option B Phase 1 — DNS Parental Control)
+  # Start together with:
+  #   docker compose --profile parental up -d
+  #   docker compose --profile music --profile parental up -d
+  # SECURITY (SEC-26): DNS defaults to 127.0.0.1 so public VPS never exposes an Open DNS Resolver.
+  # On Home LAN / ZimaOS, set ADGUARD_DNS_BIND_IP=<STATIC_LAN_IP_OF_NAS> (e.g. 192.168.1.50) to
+  # avoid conflicting with host systemd-resolved on 127.0.0.53:53, and keep Admin UI on port 3080->3000.
+  adguard-home:
+    profiles: ["parental"]
+    container_name: fmp-adguard-home
+    image: adguard/adguardhome:v0.107.57
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - CHOWN
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    ports:
+      - "${ADGUARD_DNS_BIND_IP:-127.0.0.1}:53:53/tcp"
+      - "${ADGUARD_DNS_BIND_IP:-127.0.0.1}:53:53/udp"
+      - "${ADGUARD_ADMIN_BIND_HOST:-127.0.0.1}:${ADGUARD_ADMIN_PORT:-3080}:3000/tcp"
+    volumes:
+      - ./data/adguard/work:/opt/adguardhome/work
+      - ./data/adguard/conf:/opt/adguardhome/conf
+    environment:
+      - TZ=${TZ:-Asia/Ho_Chi_Minh}
     logging:
       driver: "json-file"
       options:

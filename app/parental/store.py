@@ -1,0 +1,1201 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""SQLite repository for Family Parental Control (additive migration 001, zero SQL f-strings)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import secrets
+import sqlite3
+import uuid
+from typing import Any
+
+from app.db import Database, utc_now_iso
+from app.parental.models import (
+    MAX_CHILD_PROFILES,
+    MAX_MANAGED_ENDPOINTS,
+    MAX_PAIRING_CODES,
+    MAX_PARENTAL_EVENTS,
+    MAX_PARENTAL_POLICIES,
+    MAX_PENDING_REQ_PER_CHILD,
+    MAX_POLICY_SCHEDULES,
+    MAX_REQ_PER_CHILD_PER_DAY,
+    MAX_REQ_PER_CHILD_PER_HOUR,
+    MAX_SCHEDULES_PER_POLICY,
+    MAX_TIME_REQUESTS,
+    MAX_USAGE_ROWS,
+    VALID_ENFORCE_TIERS,
+    VALID_ENFORCEMENT_MODES,
+    VALID_LOCK_OVERRIDES,
+    VALID_MANUAL_MODES,
+    VALID_PLATFORMS,
+    VALID_SCHEDULE_ACTIONS,
+    VALID_SCHEDULE_KINDS,
+    validate_adguard_client_id,
+    validate_app_list,
+    validate_days_mask,
+    validate_hhmm,
+    validate_mac_address,
+    validate_service_list,
+)
+from app.security import hash_device_token, make_token_preview, redact_secrets, validate_member_tag
+
+# Crockford Base32 alphabet without easily confused 0/O/1/I/L (32 symbols -> 8 chars = 40 bits)
+_PAIRING_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _utc_plus_seconds(seconds: int, now_utc: dt.datetime | None = None) -> str:
+    base = now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)
+    return (base + dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+class ParentalStore:
+    """Thread-safe SQLite store sharing Database's single connection and RLock."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self._init_migrations()
+
+    def _init_migrations(self) -> None:
+        with self.db.transaction() as cur:
+            cur.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS parental_policies (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    daily_limit_minutes INTEGER NOT NULL DEFAULT 60,
+                    weekend_limit_minutes INTEGER NOT NULL DEFAULT 120,
+                    school_days_mask TEXT NOT NULL DEFAULT '1,2,3,4,5',
+                    safe_search INTEGER NOT NULL DEFAULT 1,
+                    adult_filter INTEGER NOT NULL DEFAULT 1,
+                    blocked_services_json TEXT NOT NULL DEFAULT '[]',
+                    blocked_apps_json TEXT NOT NULL DEFAULT '[]',
+                    allowed_apps_always_json TEXT NOT NULL DEFAULT '[]',
+                    warn_before_minutes INTEGER NOT NULL DEFAULT 5,
+                    offline_grace_minutes INTEGER NOT NULL DEFAULT 15,
+                    enforcement_mode TEXT NOT NULL DEFAULT 'hard',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS policy_schedules (
+                    id TEXT PRIMARY KEY,
+                    policy_id TEXT NOT NULL REFERENCES parental_policies(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    days_mask TEXT NOT NULL DEFAULT '1,2,3,4,5,6,7',
+                    start_hhmm TEXT NOT NULL,
+                    end_hhmm TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1
+                );
+
+                CREATE TABLE IF NOT EXISTS child_profiles (
+                    id TEXT PRIMARY KEY,
+                    slug TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    birth_year INTEGER,
+                    avatar_emoji TEXT NOT NULL DEFAULT '🧒',
+                    reward_points INTEGER NOT NULL DEFAULT 0,
+                    is_paused INTEGER NOT NULL DEFAULT 0,
+                    pause_until TEXT NOT NULL DEFAULT '',
+                    manual_mode TEXT NOT NULL DEFAULT '',
+                    manual_mode_until TEXT NOT NULL DEFAULT '',
+                    active_policy_id TEXT REFERENCES parental_policies(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS managed_endpoints (
+                    id TEXT PRIMARY KEY,
+                    child_id TEXT NOT NULL REFERENCES child_profiles(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    enforce_tier TEXT NOT NULL DEFAULT 'network',
+                    mac_address TEXT NOT NULL DEFAULT '',
+                    lan_ip TEXT NOT NULL DEFAULT '',
+                    adguard_client_id TEXT NOT NULL DEFAULT '',
+                    adb_port INTEGER NOT NULL DEFAULT 5555,
+                    agent_token_hash TEXT NOT NULL DEFAULT '',
+                    agent_token_preview TEXT NOT NULL DEFAULT '',
+                    agent_version TEXT NOT NULL DEFAULT '',
+                    os_info TEXT NOT NULL DEFAULT '',
+                    policy_override_id TEXT REFERENCES parental_policies(id) ON DELETE SET NULL,
+                    last_policy_version INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at TEXT NOT NULL DEFAULT '',
+                    last_state TEXT NOT NULL DEFAULT 'unknown',
+                    last_foreground_app TEXT NOT NULL DEFAULT '',
+                    lock_override_mode TEXT NOT NULL DEFAULT 'none',
+                    lock_override_until TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_pairing_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    endpoint_id TEXT NOT NULL REFERENCES managed_endpoints(id) ON DELETE CASCADE,
+                    expires_at TEXT NOT NULL,
+                    used_at TEXT NOT NULL DEFAULT '',
+                    failed_attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS usage_daily_logs (
+                    date_local TEXT NOT NULL,
+                    child_id TEXT NOT NULL REFERENCES child_profiles(id) ON DELETE CASCADE,
+                    endpoint_id TEXT NOT NULL DEFAULT '_shared',
+                    active_seconds INTEGER NOT NULL DEFAULT 0,
+                    study_seconds INTEGER NOT NULL DEFAULT 0,
+                    bonus_minutes INTEGER NOT NULL DEFAULT 0,
+                    app_breakdown_json TEXT NOT NULL DEFAULT '{}',
+                    source_kind TEXT NOT NULL DEFAULT 'network',
+                    last_seq INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (date_local, child_id, endpoint_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS time_requests (
+                    id TEXT PRIMARY KEY,
+                    child_id TEXT NOT NULL REFERENCES child_profiles(id) ON DELETE CASCADE,
+                    endpoint_id TEXT REFERENCES managed_endpoints(id) ON DELETE SET NULL,
+                    action_kind TEXT NOT NULL DEFAULT 'bonus_time',
+                    action_payload_json TEXT NOT NULL DEFAULT '{}',
+                    requested_minutes INTEGER NOT NULL DEFAULT 15,
+                    approved_minutes INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'mcp_voice',
+                    source_device_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    decided_by TEXT NOT NULL DEFAULT '',
+                    telegram_chat_id TEXT NOT NULL DEFAULT '',
+                    telegram_message_id TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS parental_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    child_id TEXT NOT NULL DEFAULT '',
+                    endpoint_id TEXT NOT NULL DEFAULT '',
+                    event_type TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'info',
+                    actor TEXT NOT NULL DEFAULT 'system',
+                    summary TEXT NOT NULL DEFAULT '',
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ep_child ON managed_endpoints(child_id);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_ep_agent_token_hash
+                    ON managed_endpoints(agent_token_hash) WHERE agent_token_hash != '';
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_ep_adguard_client
+                    ON managed_endpoints(adguard_client_id) WHERE adguard_client_id != '';
+                CREATE INDEX IF NOT EXISTS idx_sch_policy ON policy_schedules(policy_id);
+                CREATE INDEX IF NOT EXISTS idx_usage_child_date ON usage_daily_logs(child_id, date_local DESC);
+                CREATE INDEX IF NOT EXISTS idx_req_status_child ON time_requests(status, child_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_pevents_child ON parental_events(child_id, id DESC);
+                """
+            )
+            cur.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
+                (1, "001_parental_control_v1", utc_now_iso()),
+            )
+            self._seed_default_policy(cur)
+
+    def _seed_default_policy(self, cur: sqlite3.Cursor) -> None:
+        count = cur.execute("SELECT COUNT(*) FROM parental_policies").fetchone()[0]
+        if count > 0:
+            return
+        now = utc_now_iso()
+        pol_id = "pol_default_kids"
+        cur.execute(
+            "INSERT INTO parental_policies(id, name, version, daily_limit_minutes, weekend_limit_minutes, "
+            "school_days_mask, safe_search, adult_filter, blocked_services_json, blocked_apps_json, "
+            "allowed_apps_always_json, warn_before_minutes, offline_grace_minutes, enforcement_mode, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                pol_id,
+                "Tiêu chuẩn Học sinh (Mặc định)",
+                1,
+                60,
+                120,
+                "1,2,3,4,5",
+                1,
+                1,
+                json.dumps(["tiktok"]),
+                json.dumps([]),
+                json.dumps([]),
+                5,
+                15,
+                "hard",
+                now,
+                now,
+            ),
+        )
+        cur.execute(
+            "INSERT INTO policy_schedules(id, policy_id, label, kind, days_mask, start_hhmm, end_hhmm, action, enabled) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            ("sch_default_study", pol_id, "Giờ học buổi tối", "study_focus", "1,2,3,4,5", "19:30", "21:00", "block_entertainment", 1),
+        )
+        cur.execute(
+            "INSERT INTO policy_schedules(id, policy_id, label, kind, days_mask, start_hhmm, end_hhmm, action, enabled) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            ("sch_default_sleep", pol_id, "Giờ đi ngủ", "bedtime", "1,2,3,4,5,6,7", "21:30", "06:30", "block_all", 1),
+        )
+
+    # ----- Policies & Schedules -----
+    def _row_to_policy(self, row: sqlite3.Row, schedules: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "version": int(row["version"]),
+            "daily_limit_minutes": int(row["daily_limit_minutes"]),
+            "weekend_limit_minutes": int(row["weekend_limit_minutes"]),
+            "school_days_mask": row["school_days_mask"],
+            "safe_search": bool(row["safe_search"]),
+            "adult_filter": bool(row["adult_filter"]),
+            "blocked_services": json.loads(row["blocked_services_json"]),
+            "blocked_apps": json.loads(row["blocked_apps_json"]),
+            "allowed_apps_always": json.loads(row["allowed_apps_always_json"]),
+            "warn_before_minutes": int(row["warn_before_minutes"]),
+            "offline_grace_minutes": int(row["offline_grace_minutes"]),
+            "enforcement_mode": row["enforcement_mode"],
+            "schedules": schedules if schedules is not None else [],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _row_to_schedule(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "policy_id": row["policy_id"],
+            "label": row["label"],
+            "kind": row["kind"],
+            "days_mask": row["days_mask"],
+            "start_hhmm": row["start_hhmm"],
+            "end_hhmm": row["end_hhmm"],
+            "action": row["action"],
+            "enabled": bool(row["enabled"]),
+        }
+
+    def list_policies(self) -> list[dict[str, Any]]:
+        with self.db.transaction() as cur:
+            p_rows = cur.execute("SELECT * FROM parental_policies ORDER BY created_at ASC").fetchall()
+            s_rows = cur.execute("SELECT * FROM policy_schedules ORDER BY start_hhmm ASC").fetchall()
+            by_pol: dict[str, list[dict[str, Any]]] = {}
+            for s in s_rows:
+                by_pol.setdefault(s["policy_id"], []).append(self._row_to_schedule(s))
+            return [self._row_to_policy(r, by_pol.get(r["id"], [])) for r in p_rows]
+
+    def get_policy(self, policy_id: str) -> dict[str, Any] | None:
+        if not policy_id:
+            return None
+        with self.db.transaction() as cur:
+            row = cur.execute("SELECT * FROM parental_policies WHERE id=?", (policy_id,)).fetchone()
+            if not row:
+                return None
+            s_rows = cur.execute(
+                "SELECT * FROM policy_schedules WHERE policy_id=? ORDER BY start_hhmm ASC",
+                (policy_id,),
+            ).fetchall()
+            return self._row_to_policy(row, [self._row_to_schedule(s) for s in s_rows])
+
+    def create_policy(
+        self,
+        *,
+        name: str,
+        daily_limit_minutes: int = 60,
+        weekend_limit_minutes: int = 120,
+        school_days_mask: str = "1,2,3,4,5",
+        safe_search: bool = True,
+        adult_filter: bool = True,
+        blocked_services: list[str] | None = None,
+        blocked_apps: list[str] | None = None,
+        allowed_apps_always: list[str] | None = None,
+        warn_before_minutes: int = 5,
+        offline_grace_minutes: int = 15,
+        enforcement_mode: str = "hard",
+        schedules: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()[:80]
+        if not clean_name:
+            raise ValueError("Tên chính sách không được để trống.")
+        mode = (enforcement_mode or "hard").strip().lower()
+        if mode not in VALID_ENFORCEMENT_MODES:
+            raise ValueError("enforcement_mode phải là monitor, soft_warn hoặc hard.")
+        days_mask = validate_days_mask(school_days_mask)
+        svcs = validate_service_list(blocked_services)
+        apps = validate_app_list(blocked_apps)
+        allowed = validate_app_list(allowed_apps_always, max_items=50)
+        pol_id = f"pol_{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            cnt = cur.execute("SELECT COUNT(*) FROM parental_policies").fetchone()[0]
+            if cnt >= MAX_PARENTAL_POLICIES:
+                raise ValueError(f"Đã đạt giới hạn tối đa {MAX_PARENTAL_POLICIES} chính sách.")
+            cur.execute(
+                "INSERT INTO parental_policies(id, name, version, daily_limit_minutes, weekend_limit_minutes, "
+                "school_days_mask, safe_search, adult_filter, blocked_services_json, blocked_apps_json, "
+                "allowed_apps_always_json, warn_before_minutes, offline_grace_minutes, enforcement_mode, "
+                "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    pol_id,
+                    clean_name,
+                    1,
+                    max(0, min(1440, int(daily_limit_minutes))),
+                    max(0, min(1440, int(weekend_limit_minutes))),
+                    days_mask,
+                    1 if safe_search else 0,
+                    1 if adult_filter else 0,
+                    json.dumps(svcs),
+                    json.dumps(apps),
+                    json.dumps(allowed),
+                    max(0, min(60, int(warn_before_minutes))),
+                    max(1, min(120, int(offline_grace_minutes))),
+                    mode,
+                    now,
+                    now,
+                ),
+            )
+            if schedules:
+                self._replace_schedules_in_tx(cur, pol_id, schedules)
+        pol = self.get_policy(pol_id)
+        assert pol is not None
+        return pol
+
+    def _replace_schedules_in_tx(
+        self, cur: sqlite3.Cursor, policy_id: str, schedules: list[dict[str, Any]]
+    ) -> None:
+        if len(schedules) > MAX_SCHEDULES_PER_POLICY:
+            raise ValueError(f"Mỗi chính sách chỉ hỗ trợ tối đa {MAX_SCHEDULES_PER_POLICY} khung giờ.")
+        cur.execute("DELETE FROM policy_schedules WHERE policy_id=?", (policy_id,))
+        total = cur.execute("SELECT COUNT(*) FROM policy_schedules").fetchone()[0]
+        if total + len(schedules) > MAX_POLICY_SCHEDULES:
+            raise ValueError(f"Đã đạt giới hạn tối đa {MAX_POLICY_SCHEDULES} khung giờ toàn hệ thống.")
+        for item in schedules:
+            kind = str(item.get("kind") or "study_focus").strip().lower()
+            action = str(item.get("action") or "block_entertainment").strip().lower()
+            if kind not in VALID_SCHEDULE_KINDS:
+                raise ValueError(f"Loại lịch '{kind}' không hợp lệ.")
+            if action not in VALID_SCHEDULE_ACTIONS:
+                raise ValueError(f"Hành động lịch '{action}' không hợp lệ.")
+            start_hhmm = validate_hhmm(str(item.get("start_hhmm") or ""))
+            end_hhmm = validate_hhmm(str(item.get("end_hhmm") or ""))
+            dmask = validate_days_mask(str(item.get("days_mask") or "1,2,3,4,5,6,7"))
+            label = str(item.get("label") or kind).strip()[:80] or kind
+            enabled = 1 if item.get("enabled", True) else 0
+            sch_id = f"sch_{uuid.uuid4().hex[:10]}"
+            cur.execute(
+                "INSERT INTO policy_schedules(id, policy_id, label, kind, days_mask, start_hhmm, end_hhmm, action, enabled) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (sch_id, policy_id, label, kind, dmask, start_hhmm, end_hhmm, action, enabled),
+            )
+
+    def update_policy(self, policy_id: str, **fields: Any) -> dict[str, Any] | None:
+        existing = self.get_policy(policy_id)
+        if not existing:
+            return None
+        name = str(fields.get("name", existing["name"])).strip()[:80] or existing["name"]
+        daily = max(0, min(1440, int(fields.get("daily_limit_minutes", existing["daily_limit_minutes"]))))
+        weekend = max(0, min(1440, int(fields.get("weekend_limit_minutes", existing["weekend_limit_minutes"]))))
+        dmask = validate_days_mask(str(fields.get("school_days_mask", existing["school_days_mask"])))
+        safe_search = bool(fields.get("safe_search", existing["safe_search"]))
+        adult_filter = bool(fields.get("adult_filter", existing["adult_filter"]))
+        svcs = validate_service_list(fields.get("blocked_services", existing["blocked_services"]))
+        apps = validate_app_list(fields.get("blocked_apps", existing["blocked_apps"]))
+        allowed = validate_app_list(fields.get("allowed_apps_always", existing["allowed_apps_always"]), max_items=50)
+        warn_m = max(0, min(60, int(fields.get("warn_before_minutes", existing["warn_before_minutes"]))))
+        grace_m = max(1, min(120, int(fields.get("offline_grace_minutes", existing["offline_grace_minutes"]))))
+        mode = str(fields.get("enforcement_mode", existing["enforcement_mode"])).strip().lower()
+        if mode not in VALID_ENFORCEMENT_MODES:
+            raise ValueError("enforcement_mode không hợp lệ.")
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE parental_policies SET name=?, version=version+1, daily_limit_minutes=?, "
+                "weekend_limit_minutes=?, school_days_mask=?, safe_search=?, adult_filter=?, "
+                "blocked_services_json=?, blocked_apps_json=?, allowed_apps_always_json=?, "
+                "warn_before_minutes=?, offline_grace_minutes=?, enforcement_mode=?, updated_at=? WHERE id=?",
+                (
+                    name,
+                    daily,
+                    weekend,
+                    dmask,
+                    1 if safe_search else 0,
+                    1 if adult_filter else 0,
+                    json.dumps(svcs),
+                    json.dumps(apps),
+                    json.dumps(allowed),
+                    warn_m,
+                    grace_m,
+                    mode,
+                    now,
+                    policy_id,
+                ),
+            )
+            if "schedules" in fields and fields["schedules"] is not None:
+                self._replace_schedules_in_tx(cur, policy_id, list(fields["schedules"]))
+        return self.get_policy(policy_id)
+
+    def delete_policy(self, policy_id: str) -> bool:
+        with self.db.transaction() as cur:
+            cur.execute("DELETE FROM parental_policies WHERE id=?", (policy_id,))
+            return cur.rowcount > 0
+
+    # ----- Child Profiles -----
+    def _row_to_child(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "slug": row["slug"],
+            "display_name": row["display_name"],
+            "birth_year": row["birth_year"],
+            "avatar_emoji": row["avatar_emoji"],
+            "reward_points": int(row["reward_points"]),
+            "is_paused": bool(row["is_paused"]),
+            "pause_until": row["pause_until"],
+            "manual_mode": row["manual_mode"],
+            "manual_mode_until": row["manual_mode_until"],
+            "active_policy_id": row["active_policy_id"] or "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_children(self) -> list[dict[str, Any]]:
+        with self.db.transaction() as cur:
+            rows = cur.execute("SELECT * FROM child_profiles ORDER BY created_at ASC").fetchall()
+            return [self._row_to_child(r) for r in rows]
+
+    def get_child(self, child_id: str) -> dict[str, Any] | None:
+        with self.db.transaction() as cur:
+            row = cur.execute("SELECT * FROM child_profiles WHERE id=?", (child_id,)).fetchone()
+            return self._row_to_child(row) if row else None
+
+    def get_child_by_slug(self, slug: str) -> dict[str, Any] | None:
+        cleaned = (slug or "").strip().lower()
+        if not cleaned:
+            return None
+        with self.db.transaction() as cur:
+            row = cur.execute("SELECT * FROM child_profiles WHERE slug=?", (cleaned,)).fetchone()
+            return self._row_to_child(row) if row else None
+
+    def create_child(
+        self,
+        *,
+        slug: str,
+        display_name: str,
+        birth_year: int | None = None,
+        avatar_emoji: str = "🧒",
+        active_policy_id: str | None = None,
+    ) -> dict[str, Any]:
+        clean_slug = validate_member_tag(slug)
+        clean_name = (display_name or "").strip()[:64]
+        if not clean_name:
+            raise ValueError("Tên hiển thị của bé không được để trống.")
+        emoji = (avatar_emoji or "🧒").strip()[:8] or "🧒"
+        by = None
+        if birth_year is not None:
+            by = int(birth_year)
+            if not (2000 <= by <= 2035):
+                raise ValueError("Năm sinh không hợp lệ (2000–2035).")
+        child_id = f"chd_{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            cnt = cur.execute("SELECT COUNT(*) FROM child_profiles").fetchone()[0]
+            if cnt >= MAX_CHILD_PROFILES:
+                raise ValueError(f"Đã đạt giới hạn tối đa {MAX_CHILD_PROFILES} hồ sơ bé.")
+            pol_id = (active_policy_id or "").strip() or None
+            if pol_id is None:
+                row_pol = cur.execute("SELECT id FROM parental_policies ORDER BY created_at ASC LIMIT 1").fetchone()
+                pol_id = row_pol["id"] if row_pol else None
+            else:
+                exists_pol = cur.execute("SELECT 1 FROM parental_policies WHERE id=?", (pol_id,)).fetchone()
+                if not exists_pol:
+                    raise ValueError("Chính sách đã chọn không tồn tại.")
+            try:
+                cur.execute(
+                    "INSERT INTO child_profiles(id, slug, display_name, birth_year, avatar_emoji, reward_points, "
+                    "is_paused, pause_until, manual_mode, manual_mode_until, active_policy_id, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (child_id, clean_slug, clean_name, by, emoji, 0, 0, "", "", "", pol_id, now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Mã thành viên '{clean_slug}' đã tồn tại.") from exc
+        child = self.get_child(child_id)
+        assert child is not None
+        return child
+
+    def update_child(self, child_id: str, **fields: Any) -> dict[str, Any] | None:
+        existing = self.get_child(child_id)
+        if not existing:
+            return None
+        display_name = str(fields.get("display_name", existing["display_name"])).strip()[:64] or existing["display_name"]
+        avatar_emoji = str(fields.get("avatar_emoji", existing["avatar_emoji"])).strip()[:8] or "🧒"
+        birth_year = fields.get("birth_year", existing["birth_year"])
+        if birth_year is not None:
+            birth_year = int(birth_year)
+            if not (2000 <= birth_year <= 2035):
+                raise ValueError("Năm sinh không hợp lệ.")
+        reward_points = max(0, min(100000, int(fields.get("reward_points", existing["reward_points"]))))
+        is_paused = bool(fields.get("is_paused", existing["is_paused"]))
+        pause_until = str(fields.get("pause_until", existing["pause_until"]) or "").strip()
+        manual_mode = str(fields.get("manual_mode", existing["manual_mode"]) or "").strip().lower()
+        if manual_mode not in VALID_MANUAL_MODES:
+            raise ValueError("manual_mode không hợp lệ.")
+        manual_mode_until = str(fields.get("manual_mode_until", existing["manual_mode_until"]) or "").strip()
+        pol_id = fields.get("active_policy_id", existing["active_policy_id"])
+        pol_id = str(pol_id).strip() if pol_id else None
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            if pol_id is not None:
+                if not cur.execute("SELECT 1 FROM parental_policies WHERE id=?", (pol_id,)).fetchone():
+                    raise ValueError("Chính sách không tồn tại.")
+            cur.execute(
+                "UPDATE child_profiles SET display_name=?, birth_year=?, avatar_emoji=?, reward_points=?, "
+                "is_paused=?, pause_until=?, manual_mode=?, manual_mode_until=?, active_policy_id=?, updated_at=? "
+                "WHERE id=?",
+                (
+                    display_name,
+                    birth_year,
+                    avatar_emoji,
+                    reward_points,
+                    1 if is_paused else 0,
+                    pause_until,
+                    manual_mode,
+                    manual_mode_until,
+                    pol_id,
+                    now,
+                    child_id,
+                ),
+            )
+        return self.get_child(child_id)
+
+    def add_reward_points(self, child_id: str, delta: int) -> dict[str, Any] | None:
+        existing = self.get_child(child_id)
+        if not existing:
+            return None
+        new_pts = max(0, min(100000, int(existing["reward_points"]) + int(delta)))
+        return self.update_child(child_id, reward_points=new_pts)
+
+    def delete_child(self, child_id: str) -> bool:
+        with self.db.transaction() as cur:
+            cur.execute("DELETE FROM child_profiles WHERE id=?", (child_id,))
+            return cur.rowcount > 0
+
+    # ----- Managed Endpoints -----
+    def _row_to_endpoint(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "child_id": row["child_id"],
+            "name": row["name"],
+            "platform": row["platform"],
+            "enforce_tier": row["enforce_tier"],
+            "mac_address": row["mac_address"],
+            "lan_ip": row["lan_ip"],
+            "adguard_client_id": row["adguard_client_id"],
+            "adb_port": int(row["adb_port"]),
+            "agent_token_preview": row["agent_token_preview"],
+            "has_agent_token": bool(row["agent_token_hash"]),
+            "agent_version": row["agent_version"],
+            "os_info": row["os_info"],
+            "policy_override_id": row["policy_override_id"] or "",
+            "last_policy_version": int(row["last_policy_version"]),
+            "last_seen_at": row["last_seen_at"],
+            "last_state": row["last_state"],
+            "last_foreground_app": row["last_foreground_app"],
+            "lock_override_mode": row["lock_override_mode"],
+            "lock_override_until": row["lock_override_until"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_endpoints(self, child_id: str | None = None) -> list[dict[str, Any]]:
+        with self.db.transaction() as cur:
+            if child_id:
+                rows = cur.execute(
+                    "SELECT * FROM managed_endpoints WHERE child_id=? ORDER BY created_at ASC",
+                    (child_id,),
+                ).fetchall()
+            else:
+                rows = cur.execute("SELECT * FROM managed_endpoints ORDER BY created_at ASC").fetchall()
+            return [self._row_to_endpoint(r) for r in rows]
+
+    def get_endpoint(self, endpoint_id: str) -> dict[str, Any] | None:
+        with self.db.transaction() as cur:
+            row = cur.execute("SELECT * FROM managed_endpoints WHERE id=?", (endpoint_id,)).fetchone()
+            return self._row_to_endpoint(row) if row else None
+
+    def create_endpoint(
+        self,
+        *,
+        child_id: str,
+        name: str,
+        platform: str,
+        enforce_tier: str = "network",
+        mac_address: str = "",
+        lan_ip: str = "",
+        adguard_client_id: str = "",
+        adb_port: int = 5555,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()[:80]
+        if not clean_name:
+            raise ValueError("Tên thiết bị không được để trống.")
+        plat = (platform or "").strip().lower()
+        if plat not in VALID_PLATFORMS:
+            raise ValueError(f"Nền tảng '{plat}' không hợp lệ.")
+        tier = (enforce_tier or "network").strip().lower()
+        if tier not in VALID_ENFORCE_TIERS:
+            raise ValueError(f"enforce_tier '{tier}' không hợp lệ.")
+        mac = validate_mac_address(mac_address)
+        ag_cid = validate_adguard_client_id(adguard_client_id)
+        if not ag_cid and plat in ("ios_doh", "network_only", "android_tv_adb"):
+            ag_cid = f"fmp_{secrets.token_hex(8)}"
+        ep_id = f"ep_{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            if not cur.execute("SELECT 1 FROM child_profiles WHERE id=?", (child_id,)).fetchone():
+                raise ValueError("Hồ sơ bé không tồn tại.")
+            cnt = cur.execute("SELECT COUNT(*) FROM managed_endpoints").fetchone()[0]
+            if cnt >= MAX_MANAGED_ENDPOINTS:
+                raise ValueError(f"Đã đạt giới hạn tối đa {MAX_MANAGED_ENDPOINTS} thiết bị quản lý.")
+            try:
+                cur.execute(
+                    "INSERT INTO managed_endpoints(id, child_id, name, platform, enforce_tier, mac_address, "
+                    "lan_ip, adguard_client_id, adb_port, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (ep_id, child_id, clean_name, plat, tier, mac, lan_ip.strip(), ag_cid, int(adb_port), now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("Trùng mã AdGuard client_id đã sử dụng cho thiết bị khác.") from exc
+        ep = self.get_endpoint(ep_id)
+        assert ep is not None
+        return ep
+
+    def update_endpoint(self, endpoint_id: str, **fields: Any) -> dict[str, Any] | None:
+        existing = self.get_endpoint(endpoint_id)
+        if not existing:
+            return None
+        name = str(fields.get("name", existing["name"])).strip()[:80] or existing["name"]
+        plat = str(fields.get("platform", existing["platform"])).strip().lower()
+        if plat not in VALID_PLATFORMS:
+            raise ValueError("Nền tảng không hợp lệ.")
+        tier = str(fields.get("enforce_tier", existing["enforce_tier"])).strip().lower()
+        if tier not in VALID_ENFORCE_TIERS:
+            raise ValueError("enforce_tier không hợp lệ.")
+        mac = validate_mac_address(str(fields.get("mac_address", existing["mac_address"])))
+        lan_ip = str(fields.get("lan_ip", existing["lan_ip"])).strip()
+        ag_cid = validate_adguard_client_id(str(fields.get("adguard_client_id", existing["adguard_client_id"])))
+        adb_port = int(fields.get("adb_port", existing["adb_port"]))
+        last_state = str(fields.get("last_state", existing["last_state"])).strip()[:32] or "unknown"
+        last_seen_at = str(fields.get("last_seen_at", existing["last_seen_at"])).strip()
+        last_fg = str(fields.get("last_foreground_app", existing["last_foreground_app"])).strip()[:128]
+        lock_mode = str(fields.get("lock_override_mode", existing["lock_override_mode"])).strip().lower()
+        if lock_mode not in VALID_LOCK_OVERRIDES:
+            raise ValueError("lock_override_mode không hợp lệ.")
+        lock_until = str(fields.get("lock_override_until", existing["lock_override_until"])).strip()
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE managed_endpoints SET name=?, platform=?, enforce_tier=?, mac_address=?, lan_ip=?, "
+                "adguard_client_id=?, adb_port=?, last_state=?, last_seen_at=?, last_foreground_app=?, "
+                "lock_override_mode=?, lock_override_until=?, updated_at=? WHERE id=?",
+                (
+                    name,
+                    plat,
+                    tier,
+                    mac,
+                    lan_ip,
+                    ag_cid,
+                    adb_port,
+                    last_state,
+                    last_seen_at,
+                    last_fg,
+                    lock_mode,
+                    lock_until,
+                    now,
+                    endpoint_id,
+                ),
+            )
+        return self.get_endpoint(endpoint_id)
+
+    def delete_endpoint(self, endpoint_id: str) -> bool:
+        with self.db.transaction() as cur:
+            cur.execute("DELETE FROM managed_endpoints WHERE id=?", (endpoint_id,))
+            return cur.rowcount > 0
+
+    # ----- Pairing Codes (8-char Crockford Base32, 40-bit entropy, 5m TTL, burn after 5 failures) -----
+    def create_pairing_code(self, endpoint_id: str, ttl_seconds: int = 300) -> dict[str, Any]:
+        ep = self.get_endpoint(endpoint_id)
+        if not ep:
+            raise ValueError("Không tìm thấy thiết bị.")
+        raw_chars = "".join(secrets.choice(_PAIRING_ALPHABET) for _ in range(8))
+        display_code = f"{raw_chars[:4]}-{raw_chars[4:]}"
+        code_hash = hash_device_token(raw_chars)
+        now = utc_now_iso()
+        expires_at = _utc_plus_seconds(max(60, min(600, ttl_seconds)))
+        with self.db.transaction() as cur:
+            cur.execute("DELETE FROM agent_pairing_codes WHERE expires_at <= ? OR used_at != ''", (now,))
+            cur.execute("DELETE FROM agent_pairing_codes WHERE endpoint_id=?", (endpoint_id,))
+            cnt = cur.execute("SELECT COUNT(*) FROM agent_pairing_codes").fetchone()[0]
+            if cnt >= MAX_PAIRING_CODES:
+                raise ValueError("Quá nhiều mã ghép nối đang hoạt động, vui lòng thử lại sau.")
+            cur.execute(
+                "INSERT INTO agent_pairing_codes(code_hash, endpoint_id, expires_at, used_at, failed_attempts, created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (code_hash, endpoint_id, expires_at, "", 0, now),
+            )
+        return {
+            "endpoint_id": endpoint_id,
+            "pairing_code": display_code,
+            "expires_at": expires_at,
+            "ttl_seconds": ttl_seconds,
+        }
+
+    def revoke_endpoint_token(self, endpoint_id: str) -> bool:
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE managed_endpoints SET agent_token_hash='', agent_token_preview='', updated_at=? WHERE id=?",
+                (now, endpoint_id),
+            )
+            return cur.rowcount > 0
+
+    def issue_endpoint_token(self, endpoint_id: str) -> dict[str, Any] | None:
+        raw_token = f"fmp_ag_{secrets.token_urlsafe(32)}"
+        tok_hash = hash_device_token(raw_token)
+        preview = make_token_preview(raw_token)
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE managed_endpoints SET agent_token_hash=?, agent_token_preview=?, updated_at=? WHERE id=?",
+                (tok_hash, preview, now, endpoint_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        return {
+            "endpoint_id": endpoint_id,
+            "agent_token": raw_token,
+            "agent_token_preview": preview,
+        }
+
+    # ----- Usage Daily Logs (shared across all endpoints of a child) -----
+    def get_child_usage_today(self, child_id: str, date_local: str) -> dict[str, Any]:
+        with self.db.transaction() as cur:
+            rows = cur.execute(
+                "SELECT * FROM usage_daily_logs WHERE child_id=? AND date_local=?",
+                (child_id, date_local),
+            ).fetchall()
+            total_active = 0
+            total_study = 0
+            total_bonus = 0
+            apps: dict[str, int] = {}
+            for r in rows:
+                total_active += int(r["active_seconds"])
+                total_study += int(r["study_seconds"])
+                total_bonus += int(r["bonus_minutes"])
+                try:
+                    bd = json.loads(r["app_breakdown_json"] or "{}")
+                    if isinstance(bd, dict):
+                        for k, v in bd.items():
+                            apps[str(k)] = apps.get(str(k), 0) + max(0, int(v))
+                except (ValueError, TypeError):
+                    pass
+            return {
+                "date_local": date_local,
+                "child_id": child_id,
+                "active_seconds": total_active,
+                "study_seconds": total_study,
+                "bonus_minutes": total_bonus,
+                "app_breakdown": apps,
+            }
+
+    def add_bonus_minutes(self, child_id: str, date_local: str, delta_minutes: int) -> int:
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            row = cur.execute(
+                "SELECT bonus_minutes FROM usage_daily_logs WHERE date_local=? AND child_id=? AND endpoint_id='_shared'",
+                (date_local, child_id),
+            ).fetchone()
+            current = int(row["bonus_minutes"]) if row else 0
+            new_val = max(0, min(600, current + int(delta_minutes)))
+            cur.execute(
+                "INSERT INTO usage_daily_logs(date_local, child_id, endpoint_id, active_seconds, study_seconds, "
+                "bonus_minutes, app_breakdown_json, source_kind, last_seq, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(date_local, child_id, endpoint_id) DO UPDATE SET bonus_minutes=?, updated_at=?",
+                (date_local, child_id, "_shared", 0, 0, new_val, "{}", "portal", 0, now, new_val, now),
+            )
+            return new_val
+
+    def record_usage_delta(
+        self,
+        *,
+        child_id: str,
+        endpoint_id: str,
+        date_local: str,
+        active_delta_sec: int,
+        study_delta_sec: int = 0,
+        app_deltas: dict[str, int] | None = None,
+        source_kind: str = "adb",
+        seq: int = 0,
+    ) -> dict[str, Any]:
+        active_add = max(0, min(3600, int(active_delta_sec)))
+        study_add = max(0, min(3600, int(study_delta_sec)))
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            row = cur.execute(
+                "SELECT active_seconds, study_seconds, app_breakdown_json, last_seq FROM usage_daily_logs "
+                "WHERE date_local=? AND child_id=? AND endpoint_id=?",
+                (date_local, child_id, endpoint_id),
+            ).fetchone()
+            if row and seq > 0 and int(row["last_seq"]) >= seq:
+                return {"deduplicated": True, "active_seconds": int(row["active_seconds"])}
+
+            cur_active = int(row["active_seconds"]) if row else 0
+            cur_study = int(row["study_seconds"]) if row else 0
+            try:
+                bd = json.loads(row["app_breakdown_json"]) if row else {}
+                if not isinstance(bd, dict):
+                    bd = {}
+            except (ValueError, TypeError):
+                bd = {}
+
+            if app_deltas:
+                for raw_app, secs in app_deltas.items():
+                    app_name = str(raw_app or "").strip()[:80]
+                    if not app_name or any(ord(c) < 32 for c in app_name):
+                        continue
+                    s_int = max(0, min(3600, int(secs)))
+                    if s_int > 0:
+                        bd[app_name] = min(86400, int(bd.get(app_name, 0)) + s_int)
+                # Keep top 20 apps only (privacy + bounded JSON <= 4 KB)
+                if len(bd) > 20:
+                    top = sorted(bd.items(), key=lambda kv: kv[1], reverse=True)[:20]
+                    bd = dict(top)
+
+            new_active = min(86400, cur_active + active_add)
+            new_study = min(86400, cur_study + study_add)
+            new_seq = max(int(row["last_seq"]) if row else 0, int(seq))
+            bd_json = json.dumps(bd, ensure_ascii=False)[:4000]
+            cur.execute(
+                "INSERT INTO usage_daily_logs(date_local, child_id, endpoint_id, active_seconds, study_seconds, "
+                "bonus_minutes, app_breakdown_json, source_kind, last_seq, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(date_local, child_id, endpoint_id) DO UPDATE SET "
+                "active_seconds=?, study_seconds=?, app_breakdown_json=?, source_kind=?, last_seq=?, updated_at=?",
+                (
+                    date_local,
+                    child_id,
+                    endpoint_id,
+                    new_active,
+                    new_study,
+                    0,
+                    bd_json,
+                    source_kind,
+                    new_seq,
+                    now,
+                    new_active,
+                    new_study,
+                    bd_json,
+                    source_kind,
+                    new_seq,
+                    now,
+                ),
+            )
+            return {"deduplicated": False, "active_seconds": new_active, "study_seconds": new_study}
+
+    def list_usage_history(self, child_id: str, days: int = 7) -> list[dict[str, Any]]:
+        limit_days = max(1, min(30, int(days)))
+        with self.db.transaction() as cur:
+            rows = cur.execute(
+                "SELECT date_local, SUM(active_seconds) AS active_sec, SUM(study_seconds) AS study_sec, "
+                "SUM(bonus_minutes) AS bonus_min "
+                "FROM usage_daily_logs WHERE child_id=? GROUP BY date_local ORDER BY date_local DESC LIMIT ?",
+                (child_id, limit_days),
+            ).fetchall()
+            return [
+                {
+                    "date_local": r["date_local"],
+                    "active_seconds": int(r["active_sec"] or 0),
+                    "study_seconds": int(r["study_sec"] or 0),
+                    "bonus_minutes": int(r["bonus_min"] or 0),
+                }
+                for r in rows
+            ]
+
+    # ----- Time / Approval Requests (atomic anti-replay + anti-spam) -----
+    def _row_to_request(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "child_id": row["child_id"],
+            "endpoint_id": row["endpoint_id"] or "",
+            "action_kind": row["action_kind"],
+            "action_payload": json.loads(row["action_payload_json"] or "{}"),
+            "requested_minutes": int(row["requested_minutes"]),
+            "approved_minutes": int(row["approved_minutes"]),
+            "reason": row["reason"],
+            "source": row["source"],
+            "source_device_id": row["source_device_id"],
+            "status": row["status"],
+            "decided_by": row["decided_by"],
+            "telegram_chat_id": row["telegram_chat_id"],
+            "telegram_message_id": row["telegram_message_id"],
+            "expires_at": row["expires_at"],
+            "created_at": row["created_at"],
+            "decided_at": row["decided_at"],
+        }
+
+    def expire_stale_requests(self, now_utc: dt.datetime | None = None) -> int:
+        now_iso = (now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)).isoformat(
+            timespec="seconds"
+        )
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE time_requests SET status='expired', decided_at=? WHERE status='pending' AND expires_at <= ?",
+                (now_iso, now_iso),
+            )
+            return cur.rowcount
+
+    def create_time_request(
+        self,
+        *,
+        child_id: str,
+        requested_minutes: int,
+        reason: str,
+        source: str = "mcp_voice",
+        source_device_id: str = "",
+        endpoint_id: str | None = None,
+        action_kind: str = "bonus_time",
+        action_payload: dict[str, Any] | None = None,
+        ttl_seconds: int = 600,
+        enforce_kid_rate_limit: bool = True,
+        now_utc: dt.datetime | None = None,
+    ) -> dict[str, Any]:
+        base = now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)
+        now_iso = base.isoformat(timespec="seconds")
+        hour_ago = (base - dt.timedelta(hours=1)).isoformat(timespec="seconds")
+        day_ago = (base - dt.timedelta(days=1)).isoformat(timespec="seconds")
+        expires_at = _utc_plus_seconds(max(60, min(1800, ttl_seconds)), now_utc=base)
+        req_id = f"req_{uuid.uuid4().hex[:10]}"
+        clean_reason = redact_secrets(str(reason or "")).replace("\r", " ").replace("\n", " ").strip()[:200]
+        req_min = max(0, min(180, int(requested_minutes)))
+
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE time_requests SET status='expired', decided_at=? WHERE status='pending' AND expires_at <= ?",
+                (now_iso, now_iso),
+            )
+            if enforce_kid_rate_limit:
+                pending_cnt = cur.execute(
+                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND status='pending' AND action_kind='bonus_time'",
+                    (child_id,),
+                ).fetchone()[0]
+                if pending_cnt >= MAX_PENDING_REQ_PER_CHILD:
+                    raise ValueError("Đang có 1 yêu cầu xin thêm giờ chờ ba mẹ duyệt. Hãy đợi ba mẹ phản hồi nhé!")
+                hour_cnt = cur.execute(
+                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND action_kind='bonus_time' AND created_at >= ?",
+                    (child_id, hour_ago),
+                ).fetchone()[0]
+                if hour_cnt >= MAX_REQ_PER_CHILD_PER_HOUR:
+                    raise ValueError("Bé đã gửi quá số lần xin thêm giờ trong 1 giờ qua.")
+                day_cnt = cur.execute(
+                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND action_kind='bonus_time' AND created_at >= ?",
+                    (child_id, day_ago),
+                ).fetchone()[0]
+                if day_cnt >= MAX_REQ_PER_CHILD_PER_DAY:
+                    raise ValueError("Bé đã dùng hết lượt xin thêm giờ hôm nay.")
+
+            cur.execute(
+                "INSERT INTO time_requests(id, child_id, endpoint_id, action_kind, action_payload_json, "
+                "requested_minutes, approved_minutes, reason, source, source_device_id, status, "
+                "decided_by, telegram_chat_id, telegram_message_id, expires_at, created_at, decided_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    req_id,
+                    child_id,
+                    endpoint_id or None,
+                    action_kind,
+                    json.dumps(action_payload or {}, ensure_ascii=False)[:1024],
+                    req_min,
+                    0,
+                    clean_reason,
+                    source,
+                    source_device_id,
+                    "pending",
+                    "",
+                    "",
+                    "",
+                    expires_at,
+                    now_iso,
+                    "",
+                ),
+            )
+            # FIFO prune finished requests beyond MAX_TIME_REQUESTS
+            total = cur.execute("SELECT COUNT(*) FROM time_requests").fetchone()[0]
+            if total > MAX_TIME_REQUESTS:
+                cur.execute(
+                    "DELETE FROM time_requests WHERE id IN ("
+                    "SELECT id FROM time_requests WHERE status != 'pending' ORDER BY created_at ASC LIMIT ?)",
+                    (total - MAX_TIME_REQUESTS,),
+                )
+        req = self.get_time_request(req_id)
+        assert req is not None
+        return req
+
+    def get_time_request(self, request_id: str) -> dict[str, Any] | None:
+        with self.db.transaction() as cur:
+            row = cur.execute("SELECT * FROM time_requests WHERE id=?", (request_id,)).fetchone()
+            return self._row_to_request(row) if row else None
+
+    def list_time_requests(self, status_filter: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        self.expire_stale_requests()
+        lim = max(1, min(200, int(limit)))
+        with self.db.transaction() as cur:
+            if status_filter:
+                rows = cur.execute(
+                    "SELECT * FROM time_requests WHERE status=? ORDER BY created_at DESC LIMIT ?",
+                    (status_filter, lim),
+                ).fetchall()
+            else:
+                rows = cur.execute(
+                    "SELECT * FROM time_requests ORDER BY created_at DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            return [self._row_to_request(r) for r in rows]
+
+    def attach_telegram_message(self, request_id: str, chat_id: str, message_id: str) -> None:
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE time_requests SET telegram_chat_id=?, telegram_message_id=? WHERE id=?",
+                (str(chat_id), str(message_id), request_id),
+            )
+
+    def decide_time_request_atomic(
+        self,
+        *,
+        request_id: str,
+        new_status: str,
+        decided_by: str,
+        approved_minutes: int = 0,
+        now_utc: dt.datetime | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """
+        Atomically transition a pending, non-expired time_request (prevents double-approve race).
+        Returns (updated_request, error_reason). error_reason is '' on success.
+        """
+        if new_status not in ("approved", "denied", "cancelled"):
+            raise ValueError("Trạng thái duyệt không hợp lệ.")
+        now_iso = (now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)).isoformat(
+            timespec="seconds"
+        )
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE time_requests SET status=?, approved_minutes=?, decided_by=?, decided_at=? "
+                "WHERE id=? AND status='pending' AND expires_at > ?",
+                (new_status, max(0, min(180, int(approved_minutes))), decided_by[:64], now_iso, request_id, now_iso),
+            )
+            if cur.rowcount == 0:
+                existing = cur.execute("SELECT * FROM time_requests WHERE id=?", (request_id,)).fetchone()
+                if not existing:
+                    return None, "not_found"
+                if existing["status"] == "pending" and existing["expires_at"] <= now_iso:
+                    cur.execute(
+                        "UPDATE time_requests SET status='expired', decided_at=? WHERE id=? AND status='pending'",
+                        (now_iso, request_id),
+                    )
+                    return self._row_to_request(
+                        cur.execute("SELECT * FROM time_requests WHERE id=?", (request_id,)).fetchone()
+                    ), "expired"
+                return self._row_to_request(existing), f"already_{existing['status']}"
+            updated = cur.execute("SELECT * FROM time_requests WHERE id=?", (request_id,)).fetchone()
+            return self._row_to_request(updated), ""
+
+    # ----- Parental Audit & Tamper Events -----
+    def log_event(
+        self,
+        *,
+        event_type: str,
+        summary: str,
+        severity: str = "info",
+        actor: str = "system",
+        child_id: str = "",
+        endpoint_id: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        sev = severity if severity in ("info", "warn", "critical") else "info"
+        safe_summary = redact_secrets(str(summary or "")).replace("\r", " ").replace("\n", " ").strip()[:240]
+        safe_meta = redact_secrets(json.dumps(meta or {}, ensure_ascii=False))[:1024]
+        now = utc_now_iso()
+        with self.db.transaction() as cur:
+            cur.execute(
+                "INSERT INTO parental_events(child_id, endpoint_id, event_type, severity, actor, summary, meta_json, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (child_id, endpoint_id, event_type[:64], sev, actor[:64], safe_summary, safe_meta, now),
+            )
+            total = cur.execute("SELECT COUNT(*) FROM parental_events").fetchone()[0]
+            if total > MAX_PARENTAL_EVENTS:
+                cur.execute(
+                    "DELETE FROM parental_events WHERE id IN ("
+                    "SELECT id FROM parental_events ORDER BY id ASC LIMIT ?)",
+                    (total - MAX_PARENTAL_EVENTS,),
+                )
+
+    def list_events(self, child_id: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(200, int(limit)))
+        with self.db.transaction() as cur:
+            if child_id:
+                rows = cur.execute(
+                    "SELECT * FROM parental_events WHERE child_id=? ORDER BY id DESC LIMIT ?",
+                    (child_id, lim),
+                ).fetchall()
+            else:
+                rows = cur.execute(
+                    "SELECT * FROM parental_events ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "child_id": r["child_id"],
+                    "endpoint_id": r["endpoint_id"],
+                    "event_type": r["event_type"],
+                    "severity": r["severity"],
+                    "actor": r["actor"],
+                    "summary": r["summary"],
+                    "meta": json.loads(r["meta_json"] or "{}"),
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def prune_old_records(self, retention_days: int = 30, now_utc: dt.datetime | None = None) -> dict[str, int]:
+        days = max(1, min(90, int(retention_days)))
+        base = now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)
+        cutoff_iso = (base - dt.timedelta(days=days)).isoformat(timespec="seconds")
+        cutoff_date = (base - dt.timedelta(days=days)).date().isoformat()
+        with self.db.transaction() as cur:
+            cur.execute("DELETE FROM usage_daily_logs WHERE date_local < ?", (cutoff_date,))
+            usage_del = cur.rowcount
+            cur.execute("DELETE FROM time_requests WHERE status != 'pending' AND created_at < ?", (cutoff_iso,))
+            req_del = cur.rowcount
+            cur.execute("DELETE FROM parental_events WHERE created_at < ?", (cutoff_iso,))
+            ev_del = cur.rowcount
+            cur.execute("DELETE FROM agent_pairing_codes WHERE expires_at <= ?", (base.isoformat(timespec="seconds"),))
+            pair_del = cur.rowcount
+            # Enforce hard cap on usage_daily_logs
+            u_cnt = cur.execute("SELECT COUNT(*) FROM usage_daily_logs").fetchone()[0]
+            if u_cnt > MAX_USAGE_ROWS:
+                cur.execute(
+                    "DELETE FROM usage_daily_logs WHERE rowid IN ("
+                    "SELECT rowid FROM usage_daily_logs ORDER BY date_local ASC LIMIT ?)",
+                    (u_cnt - MAX_USAGE_ROWS,),
+                )
+                usage_del += cur.rowcount
+            return {"usage": usage_del, "requests": req_del, "events": ev_del, "pairings": pair_del}

@@ -40,7 +40,7 @@ def test_portal_crud_gemini_and_standard_mcp(tmp_path: Path):
         # 1. Health & Web UI
         h = client.get("/health")
         assert h.status_code == 200 and h.json()["ok"] is True
-        assert h.json()["tools"] == 20
+        assert h.json()["tools"] == 26
         assert client.get("/").status_code == 200
 
         # 2. Create a Kids Mode Gemini device
@@ -138,29 +138,71 @@ def test_xiaozhi_mcp_pagination_and_tool_call(tmp_path: Path):
             wss_url="wss://api.xiaozhi.me/mcp/?token=demo_secret_token_123456",
             kids_mode=False,
         )
-        # Walk all tools/list pages and verify every page < 8000 UTF-8 bytes
+        # 1. initialize advertises tools.listChanged=True
+        init_resp = asyncio.run(
+            handle_mcp_jsonrpc(
+                {"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {}},
+                dev,
+                app.state.registry,
+                app.state.db,
+                app.state.settings,
+            )
+        )
+        assert init_resp is not None
+        assert init_resp["result"]["capabilities"]["tools"]["listChanged"] is True
+
+        # 2. Default tools/list returns all 20/20 tools in a single frame (< 65536 UTF-8 bytes)
+        resp = asyncio.run(
+            handle_mcp_jsonrpc(
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+                dev,
+                app.state.registry,
+                app.state.db,
+                app.state.settings,
+            )
+        )
+        assert resp is not None
+        raw_bytes = len(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+        assert raw_bytes < 65536
+        assert "nextCursor" not in resp["result"]
+        assert len(resp["result"]["tools"]) == 20
+
+        # 3. Explicit small max_bytes pagination still works cleanly when requested
         seen_tools: list[str] = []
         cursor = None
         for _ in range(10):
-            resp = asyncio.run(
-                handle_mcp_jsonrpc(
-                    {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {"cursor": cursor} if cursor else {}},
-                    dev,
-                    app.state.registry,
-                    app.state.db,
-                    app.state.settings,
-                )
+            page, cursor = app.state.registry.paginate_mcp_tools(
+                enabled_packs=dev["enabled_packs"],
+                kids_mode=False,
+                cursor=cursor,
+                max_bytes=7500,
             )
-            assert resp is not None
-            raw_bytes = len(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
-            assert raw_bytes < 8000
-            seen_tools.extend(t["name"] for t in resp["result"]["tools"])
-            cursor = resp["result"].get("nextCursor")
+            assert len(json.dumps({"tools": page}, ensure_ascii=False).encode("utf-8")) < 8000
+            seen_tools.extend(t["name"] for t in page)
             if not cursor:
                 break
         assert len(seen_tools) == 20
 
-        # Call tool via XiaoZhi JSON-RPC
+        # 4. Toggling kids_mode or enabled_packs pushes notifications/tools/list_changed over active WSS
+        sent_frames: list[str] = []
+
+        class _FakeWs:
+            async def send(self, data: str) -> None:
+                sent_frames.append(data)
+
+        app.state.wss_mgr._sockets[dev["id"]] = _FakeWs()
+        app.state.wss_mgr._envelope_mode[dev["id"]] = "mcp"
+        app.state.wss_mgr._session_ids[dev["id"]] = "sess_1"
+
+        r_patch = client.patch(f"/api/devices/{dev['id']}", json={"kids_mode": True})
+        assert r_patch.status_code == 200
+        assert len(sent_frames) == 1
+        frame_obj = json.loads(sent_frames[0])
+        assert frame_obj["type"] == "mcp"
+        assert frame_obj["session_id"] == "sess_1"
+        assert frame_obj["payload"]["method"] == "notifications/tools/list_changed"
+
+        # 5. Call tool via XiaoZhi JSON-RPC
         call_resp = asyncio.run(
             handle_mcp_jsonrpc(
                 {

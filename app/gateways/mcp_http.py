@@ -46,6 +46,7 @@ async def mcp_endpoint(request: Request) -> Response:
         db=db,
         settings=settings,
         gateway="mcp_http",
+        parental=getattr(request.app.state, "parental", None),
     )
     if resp is None:
         return Response(status_code=204)

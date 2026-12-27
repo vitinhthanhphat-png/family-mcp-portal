@@ -3,85 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Family MCP Portal — Trợ lý Gia đình cho XiaoZhi &amp; Gemini Live</title>
-<style nonce="__CSP_NONCE__">
-:root{--bg:#f2faf8;--card:#ffffff;--teal:#0f5c54;--teal2:#157a6e;--mint:#d9f3ec;--ink:#0f172a;--muted:#475569;--line:#d5e7e2;--ok:#15803d;--warn:#b45309;--bad:#b91c1c}
-*{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
-header{background:linear-gradient(135deg,var(--teal),var(--teal2));color:#fff;padding:16px 20px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
-header h1{margin:0;font-size:20px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-header small{opacity:.88;display:block;font-size:13px;margin-top:2px}
-.header-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.stats{display:flex;gap:8px;flex-wrap:wrap}
-.pill{background:rgba(255,255,255,.16);padding:5px 11px;border-radius:999px;font-size:12px;font-weight:600}
-nav{background:#fff;border-bottom:1px solid var(--line);display:flex;gap:6px;padding:10px 20px;flex-wrap:wrap;position:sticky;top:0;z-index:5}
-nav button{border:1px solid var(--line);background:#fff;color:var(--ink);padding:8px 14px;border-radius:10px;font-weight:600;cursor:pointer;font-size:13px}
-nav button.active{background:var(--teal);color:#fff;border-color:var(--teal)}
-main{max-width:1120px;margin:18px auto;padding:0 16px 40px}
-.grid2{display:grid;grid-template-columns:1.15fr .85fr;gap:16px}
-@media(max-width:860px){.grid2{grid-template-columns:1fr}}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 4px 16px rgba(15,92,84,.05)}
-.card.dark{background:linear-gradient(155deg,#0d4a44,#136a60);color:#fff;border:none}
-.card.dark label,.card.dark .muted{color:#cbeee5}
-h2{margin:0 0 12px;font-size:17px}
-h3{margin:0 0 8px;font-size:15px}
-label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:10px 0 4px}
-input,select,textarea{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:10px;font-size:14px;background:#fff;color:var(--ink)}
-input[readonly]{background:#f1f5f9;color:var(--muted);cursor:not-allowed}
-textarea{min-height:74px;font-family:ui-monospace,Consolas,monospace;font-size:13px}
-.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.btn{border:none;border-radius:10px;padding:9px 15px;font-weight:600;cursor:pointer;font-size:13px}
-.btn:disabled{opacity:.55;cursor:not-allowed}
-.btn.pri{background:var(--teal);color:#fff}
-.btn.sec{background:var(--mint);color:var(--teal)}
-.btn.dan{background:#fee2e2;color:var(--bad)}
-.btn.sm{padding:5px 10px;font-size:12px}
-.btn.hdr-out{background:rgba(255,255,255,.18);color:#fff;border:1px solid rgba(255,255,255,.35);padding:6px 12px;border-radius:999px;font-size:12px}
-.btn.hdr-out:hover{background:rgba(255,255,255,.28)}
-.checks{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
-.chk{display:inline-flex;align-items:center;gap:5px;background:var(--bg);border:1px solid var(--line);padding:5px 10px;border-radius:999px;font-size:12px;cursor:pointer}
-.chk input{width:auto;margin:0}
-.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
-.b-ok{background:#dcfce7;color:var(--ok)}.b-warn{background:#fef3c7;color:var(--warn)}.b-bad{background:#fee2e2;color:var(--bad)}.b-kid{background:#e0f2fe;color:#0369a1}
-.tools-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px}
-.tool-card{border:1px solid var(--line);border-radius:12px;padding:12px;background:#fbfffe;display:flex;flex-direction:column;justify-content:space-between;gap:8px}
-.tool-card .ex{font-size:12px;color:var(--teal);background:var(--mint);padding:5px 8px;border-radius:8px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
-pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:auto;font-size:12px;white-space:pre-wrap;margin:8px 0 0}
-.hidden{display:none}
-.muted{color:var(--muted);font-size:13px}
-.codebox{background:rgba(0,0,0,.22);padding:8px 10px;border-radius:8px;font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all;margin-top:4px}
-.flex-1{flex:1}
-.justify-between{justify-content:space-between}
-.w-100{width:100px}
-.w-110{width:110px}
-.w-130{width:130px}
-.max-w-280{max-width:280px}
-.mt-0{margin-top:0}
-.mt-4{margin-top:4px}
-.mt-6{margin-top:6px}
-.mt-8{margin-top:8px}
-.mt-10{margin-top:10px}
-.mt-12{margin-top:12px}
-.mt-14{margin-top:14px}
-.my-6{margin:6px 0}
-.mono-sm{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-break:break-all}
-.row-item{border-bottom:1px solid var(--line);padding:6px 0}
-.err-text{color:var(--bad);font-size:13px;font-weight:600}
-.ok-text{color:var(--ok);font-size:13px;font-weight:600}
-.token-once{background:#fffbeb;border:1.5px solid #f59e0b;border-radius:16px;padding:16px 18px;margin-bottom:16px;box-shadow:0 4px 16px rgba(180,83,9,.08)}
-.token-once h3{color:var(--warn);margin:0}
-.token-once-warn{color:var(--bad);font-size:12px;font-weight:600;margin-top:6px}
-.token-once-value{background:#0b1220;color:#fef08a;padding:10px 12px;border-radius:10px;font-family:ui-monospace,Consolas,monospace;font-size:13px;word-break:break-all;margin-top:8px;user-select:all}
-.sr-copy{position:fixed;top:-9999px;left:-9999px;opacity:0}
-</style>
+<title>Family MCP Portal — Trợ lý &amp; Quản lý Gia đình</title>
+<link rel="stylesheet" href="/static/styles.css?v=__APP_VERSION__" nonce="__CSP_NONCE__">
 </head>
 <body>
 <header>
   <div>
     <h1>🏠 Family MCP Portal <span class="pill">AGPL-3.0 · Docker</span></h1>
-    <small>Trợ lý gia đình dùng chung cho <b>xiaozhi.me</b>, <b>Gemini Live</b> &amp; <b>Music Server R1</b></small>
+    <small>Trợ lý &amp; Trung tâm Quản lý Gia đình cho <b>xiaozhi.me</b>, <b>Gemini Live</b> &amp; <b>Music Server R1</b></small>
   </div>
   <div class="header-right">
     <div class="stats" id="hdr-stats">
@@ -93,6 +22,7 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
 
 <nav id="main-nav">
   <button type="button" id="nb-devices" class="active" data-tab="devices">🔌 Thiết bị &amp; Kết nối</button>
+  <button type="button" id="nb-parental" data-tab="parental">🛡️ Quản lý Bé <span id="nav-parental-badge" class="badge b-bad hidden"></span></button>
   <button type="button" id="nb-tools" data-tab="tools">🧰 Kho Công cụ &amp; Test</button>
   <button type="button" id="nb-family" data-tab="family">📔 Sổ tay Gia đình</button>
   <button type="button" id="nb-settings" data-tab="settings">🎵 Nhạc R1 &amp; Cài đặt</button>
@@ -113,7 +43,7 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
   <section id="tab-devices">
     <div class="grid2">
       <div class="card">
-        <h2>➕ Thêm thiết bị mới</h2>
+        <h2>➕ Thêm thiết bị AI mới</h2>
         <label for="d-name">Tên thiết bị / Phòng</label>
         <input id="d-name" placeholder="VD: ES3C40P Bàn học bé Tin / Loa phòng khách">
         <label for="d-kind">Loại kết nối</label>
@@ -126,20 +56,33 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
           <label for="d-wss">Link WSS từ xiaozhi.me (Agent → MCP Settings)</label>
           <input id="d-wss" placeholder="wss://api.xiaozhi.me/mcp/?token=...">
         </div>
-        <label for="d-member">Thành viên mặc định</label>
-        <select id="d-member">
-          <option value="chung">Cả nhà (chung)</option>
-          <option value="be">Các bé (be)</option>
-          <option value="ong_ba">Ông bà (ong_ba)</option>
-          <option value="ba">Ba (ba)</option>
-          <option value="me">Mẹ (me)</option>
-        </select>
+        <div class="row">
+          <div class="flex-1">
+            <label for="d-member">Thành viên mặc định</label>
+            <select id="d-member">
+              <option value="chung">Cả nhà (chung)</option>
+              <option value="be">Các bé (be)</option>
+              <option value="ong_ba">Ông bà (ong_ba)</option>
+              <option value="ba">Ba (ba)</option>
+              <option value="me">Mẹ (me)</option>
+            </select>
+          </div>
+          <div class="flex-1">
+            <label for="d-role">Vai trò quyền hạn (SEC-19)</label>
+            <select id="d-role">
+              <option value="shared">Loa dùng chung (shared)</option>
+              <option value="parent">Thiết bị phụ huynh (parent)</option>
+              <option value="child">Thiết bị trẻ em (child)</option>
+            </select>
+          </div>
+        </div>
         <label>Chọn Pack công cụ cho thiết bị này</label>
         <div class="checks" id="d-packs">
           <label class="chk"><input type="checkbox" value="vietnam_life" checked> 🇻🇳 Đời sống VN</label>
           <label class="chk"><input type="checkbox" value="study_stem" checked> 📚 Học tập STEM</label>
           <label class="chk"><input type="checkbox" value="family_hub" checked> 🏠 Gia đình chung</label>
           <label class="chk"><input type="checkbox" value="kids_media" checked> 🎵 Giải trí &amp; Nhạc R1</label>
+          <label class="chk"><input type="checkbox" value="parental_control"> 🛡️ Quản lý Bé (Opt-in)</label>
         </div>
         <div class="checks mt-10">
           <label class="chk"><input type="checkbox" id="d-kids"> 🛡️ Bật Chế độ Trẻ em (Kids Mode: lọc công cụ an toàn &amp; chặn xóa ký ức)</label>
@@ -154,7 +97,7 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
         <h2>🚀 Dùng chung XiaoZhi &amp; Gemini Live</h2>
         <p class="muted mt-0">1 server Docker duy nhất — chạy Local NAS hay Public VPS đều được:</p>
         <h3>1. Với XiaoZhi.me</h3>
-        <div class="muted">Dán <b>Link WSS</b> bên trái → Server tự nối outbound WS, không cần mở port router!</div>
+        <div class="muted">Dán <b>Link WSS</b> bên trái → Server tự nối outbound WS, trả đủ toàn bộ công cụ trong 1 lượt &amp; tự đồng bộ khi bật/tắt Kids Mode!</div>
         <h3 class="mt-12">2. Với Gemini Live (ES3C40P / App)</h3>
         <div class="codebox" id="ep-gemini-boot">GET /v1/gemini/bootstrap</div>
         <div class="codebox" id="ep-gemini-call">POST /v1/tools/call</div>
@@ -179,7 +122,7 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
 
     <div class="card">
       <div class="row justify-between">
-        <h2>📱 Thiết bị đã đăng ký</h2>
+        <h2>📱 Thiết bị AI đã đăng ký</h2>
         <button type="button" id="btn-refresh-devices" class="btn sec sm">Làm mới</button>
       </div>
       <table>
@@ -189,7 +132,128 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
     </div>
   </section>
 
-  <!-- TAB 2: TOOLS & SANDBOX -->
+  <!-- TAB 2: PARENTAL CONTROL -->
+  <section id="tab-parental" class="hidden">
+    <div id="pc-msg" class="err-text mt-0 hidden" role="alert"></div>
+
+    <div id="pc-queue-card" class="token-once hidden">
+      <div class="row justify-between">
+        <h3>🙋 Yêu cầu Xin thêm giờ &amp; Xác nhận 2FA đang chờ duyệt</h3>
+        <button type="button" id="btn-pc-refresh-top" class="btn sec sm">Làm mới</button>
+      </div>
+      <div id="pc-queue-list" class="mt-8"></div>
+    </div>
+
+    <div id="pc-pair-box" class="token-once hidden" role="status" aria-live="polite">
+      <div class="row justify-between">
+        <h3 id="pc-pair-title">🔗 Mã ghép nối Agent (hết hạn sau 5 phút)</h3>
+        <button type="button" id="btn-pc-pair-close" class="btn sec sm">Đóng</button>
+      </div>
+      <div class="token-once-warn">⚠️ Mã dùng 1 lần (40-bit) — nhập vào Windows/Android Agent ngay!</div>
+      <div id="pc-pair-code" class="token-once-value"></div>
+    </div>
+
+    <div class="card">
+      <div class="row justify-between">
+        <h2>🧒 Hồ sơ các Bé &amp; Điều khiển 1 chạm</h2>
+        <div class="row">
+          <button type="button" id="btn-pc-reconcile" class="btn sec sm">⚡ Đồng bộ AdGuard &amp; TV</button>
+          <button type="button" id="btn-pc-refresh" class="btn sec sm">Làm mới</button>
+        </div>
+      </div>
+      <div id="pc-children-grid" class="parental-grid mt-10"></div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>➕ Tạo Hồ sơ Bé mới</h2>
+        <div class="row">
+          <input id="pc-ch-emoji" value="👦" class="w-70" placeholder="👦">
+          <input id="pc-ch-name" class="flex-1" placeholder="Tên bé (VD: Bé Bo)">
+          <input id="pc-ch-slug" class="w-130" placeholder="slug (VD: be_bo)">
+        </div>
+        <div class="row mt-8">
+          <select id="pc-ch-policy" class="flex-1"></select>
+          <button type="button" id="btn-pc-add-child" class="btn pri">Tạo hồ sơ bé</button>
+        </div>
+        <div class="muted mt-6">Gợi ý: đặt <code>slug</code> trùng với thành viên thiết bị Kids Mode để bé hỏi giờ &amp; xin thêm giờ tự động.</div>
+      </div>
+
+      <div class="card">
+        <h2>🖥️ Thêm Thiết bị của Bé (5 nền tảng)</h2>
+        <div class="row">
+          <select id="pc-ep-child" class="flex-1"></select>
+          <select id="pc-ep-platform" class="flex-1">
+            <option value="android_tv_adb">📺 Android TV (ADB LAN — GĐ 1)</option>
+            <option value="network_only">🌐 Thiết bị Wi-Fi qua AdGuard DNS (GĐ 1)</option>
+            <option value="ios_doh">🍎 iPhone / iPad (DNS + DoH ClientID)</option>
+            <option value="windows_agent">💻 Máy tính Windows (Agent Go — GĐ 2)</option>
+            <option value="android_agent">📱 Android Phone / Tablet (Agent — GĐ 3)</option>
+          </select>
+        </div>
+        <div class="row mt-6">
+          <input id="pc-ep-name" class="flex-1" placeholder="Tên thiết bị (VD: TV Phòng khách / iPad Bé Bo)">
+          <input id="pc-ep-ip" class="w-150" placeholder="IP LAN (192.168.1.x)">
+          <input id="pc-ep-port" class="w-90" value="5555" placeholder="5555">
+        </div>
+        <div class="row mt-6">
+          <input id="pc-ep-mac" class="flex-1" placeholder="MAC (tùy chọn: aa:bb:cc:dd:ee:ff)">
+          <input id="pc-ep-agid" class="flex-1" placeholder="AdGuard ClientID (tự sinh nếu trống)">
+        </div>
+        <div class="row mt-10">
+          <button type="button" id="btn-pc-add-ep" class="btn pri">Thêm thiết bị</button>
+          <button type="button" id="btn-pc-load-ag-clients" class="btn sec sm">🔍 Đọc Client AdGuard</button>
+        </div>
+        <div id="pc-ag-clients-out" class="muted mt-6"></div>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>🛡️ Hạ tầng: AdGuard Home &amp; ADB TV</h2>
+        <div id="pc-infra-badges" class="row mb-8"></div>
+        <label for="pc-ag-url">AdGuard Home URL (Docker: <code>http://adguard-home:3000</code>)</label>
+        <input id="pc-ag-url" placeholder="http://adguard-home:3000 hoặc http://192.168.1.50:3080">
+        <div class="row mt-6">
+          <input id="pc-ag-user" class="flex-1" placeholder="Tên đăng nhập AdGuard">
+          <input id="pc-ag-pass" type="password" class="flex-1" placeholder="Mật khẩu mới (để trống nếu giữ nguyên)">
+        </div>
+        <div class="row mt-10">
+          <button type="button" id="btn-pc-save-ag" class="btn pri sm">Lưu AdGuard</button>
+          <button type="button" id="btn-pc-test-ag" class="btn sec sm">Kiểm tra AdGuard</button>
+        </div>
+        <pre id="pc-ag-out" class="mt-8">Chưa kiểm tra AdGuard Home.</pre>
+      </div>
+
+      <div class="card">
+        <h2>🤖 Telegram Phụ huynh &amp; PIN / TOTP 2FA</h2>
+        <label for="pc-tg-token">Telegram Bot Token (chỉ ghi, không hiện lại)</label>
+        <input id="pc-tg-token" type="password" placeholder="123456789:AA... (để trống nếu giữ nguyên)">
+        <div class="row mt-6">
+          <input id="pc-tg-chats" class="flex-1" placeholder="Chat ID phụ huynh (VD: 123456789, 987654321)">
+          <input id="pc-tg-report" class="w-100" value="21:00" placeholder="21:00">
+        </div>
+        <div class="row mt-8">
+          <button type="button" id="btn-pc-save-tg" class="btn pri sm">Lưu Telegram</button>
+          <button type="button" id="btn-pc-test-tg" class="btn sec sm">Gửi tin thử</button>
+        </div>
+        <label for="pc-pin-input">Mã PIN Phụ huynh cục bộ (6–12 số, băm scrypt)</label>
+        <div class="row">
+          <input id="pc-pin-input" type="password" class="flex-1" placeholder="Nhập PIN mới (VD: 849201)">
+          <button type="button" id="btn-pc-save-pin" class="btn sec sm">Đặt PIN</button>
+          <button type="button" id="btn-pc-gen-totp" class="btn sec sm">🔑 Tạo TOTP 2FA</button>
+        </div>
+        <pre id="pc-tg-out" class="mt-8">Telegram Long-Polling: không cần mở port NAT trên NAS/ZimaOS.</pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>📜 Nhật ký Quản lý Bé &amp; Cảnh báo gần đây</h2>
+      <div id="pc-events-list" class="muted">Đang tải...</div>
+    </div>
+  </section>
+
+  <!-- TAB 3: TOOLS & SANDBOX -->
   <section id="tab-tools" class="hidden">
     <div class="card">
       <h2>🧪 Test thử công cụ trực tiếp (Sandbox)</h2>
@@ -213,7 +277,7 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
     <div id="packs-container"></div>
   </section>
 
-  <!-- TAB 3: FAMILY HUB -->
+  <!-- TAB 4: FAMILY HUB -->
   <section id="tab-family" class="hidden">
     <div id="family-msg" class="err-text mt-0 hidden" role="alert"></div>
     <div class="grid2">
@@ -255,7 +319,7 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
     </div>
   </section>
 
-  <!-- TAB 4: MUSIC R1 & SETTINGS -->
+  <!-- TAB 5: MUSIC R1 & SETTINGS -->
   <section id="tab-settings" class="hidden">
     <div class="card">
       <h2>🎵 Kết nối TechshareVN-Music-Server-for-AI (Loa R1 / YouTube / Radio)</h2>
@@ -287,7 +351,7 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
     </div>
   </section>
 
-  <!-- TAB 5: LOGS -->
+  <!-- TAB 6: LOGS -->
   <section id="tab-logs" class="hidden">
     <div class="card">
       <div class="row justify-between">
@@ -302,862 +366,6 @@ pre{background:#0b1220;color:#e2e8f0;padding:12px;border-radius:10px;overflow:au
   </section>
 </main>
 
-<script nonce="__CSP_NONCE__">
-'use strict';
-
-const $ = id => document.getElementById(id);
-let allPacks = [];
-let allTools = [];
-let currentOneTimeToken = '';
-let fmSearchTimer = null;
-
-function el(tag, attrs, ...children){
-  const node = document.createElement(tag);
-  if(attrs){
-    for(const [k, v] of Object.entries(attrs)){
-      if(v === null || v === undefined || v === false) continue;
-      if(k === 'className'){
-        node.className = String(v);
-      } else if(k === 'dataset' && typeof v === 'object'){
-        for(const [dk, dv] of Object.entries(v)){
-          if(dv !== null && dv !== undefined) node.dataset[dk] = String(dv);
-        }
-      } else if(k === 'disabled' || k === 'checked' || k === 'readOnly'){
-        node[k] = Boolean(v);
-      } else if(k === 'value'){
-        node.value = String(v);
-      } else if(k === 'type' || k === 'colSpan' || k === 'title' || k === 'id'){
-        node[k] = v;
-      } else {
-        node.setAttribute(k, String(v));
-      }
-    }
-  }
-  for(const ch of children.flat()){
-    if(ch === null || ch === undefined || ch === false) continue;
-    if(typeof ch === 'string' || typeof ch === 'number'){
-      node.appendChild(document.createTextNode(String(ch)));
-    } else {
-      node.appendChild(ch);
-    }
-  }
-  return node;
-}
-
-function extractDetail(payload){
-  if(!payload) return '';
-  if(typeof payload.detail === 'string') return payload.detail;
-  if(Array.isArray(payload.detail)){
-    return payload.detail.map(x => (x && x.msg) ? String(x.msg) : String(x)).join('; ');
-  }
-  return '';
-}
-
-function formatAuthError(status, detail, retryAfter){
-  const suffix = detail ? ` (${detail})` : '';
-  if(status === 401){
-    return 'Sai mật khẩu quản trị hoặc phiên đăng nhập đã hết hạn.' + suffix;
-  }
-  if(status === 429){
-    const wait = retryAfter ? ` Vui lòng thử lại sau ${retryAfter} giây.` : '';
-    return 'Tài khoản bị khóa tạm thời do thử sai quá nhiều lần.' + wait + suffix;
-  }
-  if(status === 403){
-    return 'Truy cập bị từ chối (403 — IP công cộng không được phép hoặc lỗi xác thực CSRF).' + suffix;
-  }
-  if(status === 503){
-    return 'Cổng đang khóa bảo mật (503 — cấu hình thiếu ADMIN_PASSWORD).' + suffix;
-  }
-  return `Yêu cầu thất bại (HTTP ${status}).` + suffix;
-}
-
-function showAuthBar(message, isInfo){
-  $('auth-bar').classList.remove('hidden');
-  $('btn-logout').classList.add('hidden');
-  const msgEl = $('auth-msg');
-  if(message){
-    msgEl.textContent = message;
-    msgEl.className = (isInfo ? 'muted' : 'err-text') + ' mt-8';
-  } else {
-    msgEl.textContent = '';
-    msgEl.className = 'err-text mt-8 hidden';
-  }
-}
-
-function hideAuthBar(){
-  $('auth-bar').classList.add('hidden');
-  $('auth-msg').textContent = '';
-  $('auth-msg').className = 'err-text mt-8 hidden';
-}
-
-function setDeviceMsg(text, isError){
-  const m = $('d-msg');
-  m.textContent = text || '';
-  m.className = isError ? 'err-text' : (text ? 'ok-text' : 'muted');
-}
-
-function setFamilyMsg(text){
-  const m = $('family-msg');
-  if(text){
-    m.textContent = text;
-    m.className = 'err-text mt-0';
-  } else {
-    m.textContent = '';
-    m.className = 'err-text mt-0 hidden';
-  }
-}
-
-async function api(url, opts = {}){
-  const { silent401 = false, headers = {}, ...fetchOpts } = opts;
-  const r = await fetch(url, {
-    ...fetchOpts,
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...headers },
-  });
-  let data = null;
-  try {
-    data = await r.json();
-  } catch(_){
-    data = null;
-  }
-  const detail = extractDetail(data);
-  const retryAfter = r.headers.get('Retry-After') || '';
-  if(r.status === 401){
-    if(silent401){
-      showAuthBar('', false);
-    } else {
-      showAuthBar(formatAuthError(401, detail, retryAfter), false);
-    }
-    const err = new Error(detail || 'Unauthorized');
-    err.status = 401;
-    throw err;
-  }
-  if(r.status === 403 || r.status === 429 || r.status === 503){
-    const msg = formatAuthError(r.status, detail, retryAfter);
-    showAuthBar(msg, false);
-    const err = new Error(msg);
-    err.status = r.status;
-    throw err;
-  }
-  if(!r.ok){
-    const err = new Error(detail || `HTTP ${r.status}`);
-    err.status = r.status;
-    throw err;
-  }
-  hideAuthBar();
-  return data;
-}
-
-async function loginAdmin(){
-  const pwdInput = $('admin-pwd');
-  const password = pwdInput.value.trim();
-  if(!password){
-    showAuthBar('Vui lòng nhập mật khẩu quản trị.', false);
-    pwdInput.focus();
-    return;
-  }
-  const btn = $('btn-login');
-  btn.disabled = true;
-  try {
-    const r = await fetch('/api/auth/login', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
-    });
-    let data = null;
-    try { data = await r.json(); } catch(_){ data = null; }
-    if(r.ok){
-      pwdInput.value = '';
-      hideAuthBar();
-      await boot();
-      return;
-    }
-    const detail = extractDetail(data);
-    const retryAfter = r.headers.get('Retry-After') || '';
-    if(r.status === 401){
-      pwdInput.value = '';
-      pwdInput.focus();
-    }
-    showAuthBar(formatAuthError(r.status, detail, retryAfter), false);
-  } catch(e){
-    showAuthBar('Không thể kết nối máy chủ đăng nhập: ' + e.message, false);
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-async function logoutAdmin(){
-  try {
-    await fetch('/api/auth/logout', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-    });
-  } catch(_){}
-  hideOneTimeToken();
-  $('admin-pwd').value = '';
-  $('dev-tbody').replaceChildren(
-    el('tr', null, el('td', { colSpan: 4, className: 'muted' }, 'Đã đăng xuất phiên quản trị.'))
-  );
-  $('packs-container').replaceChildren();
-  $('sb-tool').replaceChildren();
-  $('fm-list').replaceChildren();
-  $('rem-list').replaceChildren();
-  $('sh-list').replaceChildren();
-  $('logs-tbody').replaceChildren();
-  $('hdr-stats').replaceChildren(el('span', { className: 'pill' }, '🔒 Đã đăng xuất'));
-  showAuthBar('Đã đăng xuất. Vui lòng nhập mật khẩu để đăng nhập lại.', true);
-  $('admin-pwd').focus();
-}
-
-function showOneTimeToken(token, label, isRotated){
-  currentOneTimeToken = token || '';
-  if(!currentOneTimeToken) return;
-  $('token-once-title').textContent = isRotated
-    ? `🔑 Token mới sau khi xoay vòng (${label})`
-    : `🔑 Device Token mới cho "${label}"`;
-  $('token-once-val').textContent = currentOneTimeToken;
-  $('token-copy-msg').textContent = '';
-  $('token-once-box').classList.remove('hidden');
-  $('token-once-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-}
-
-function hideOneTimeToken(){
-  currentOneTimeToken = '';
-  $('token-once-val').textContent = '';
-  $('token-copy-msg').textContent = '';
-  $('token-once-box').classList.add('hidden');
-}
-
-async function copyOneTimeToken(){
-  if(!currentOneTimeToken) return;
-  const msg = $('token-copy-msg');
-  try {
-    if(navigator.clipboard && window.isSecureContext){
-      await navigator.clipboard.writeText(currentOneTimeToken);
-    } else {
-      const ta = el('textarea', { className: 'sr-copy', readOnly: true, value: currentOneTimeToken });
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    }
-    msg.textContent = 'Đã sao chép vào clipboard!';
-    msg.className = 'ok-text';
-  } catch(_){
-    msg.textContent = 'Không thể tự copy — hãy bôi đen token phía trên để sao chép thủ công.';
-    msg.className = 'err-text';
-  }
-}
-
-function showTab(name){
-  ['devices', 'tools', 'family', 'settings', 'logs'].forEach(t => {
-    $('tab-' + t).classList.toggle('hidden', t !== name);
-    $('nb-' + t).classList.toggle('active', t === name);
-  });
-  if(name === 'family') loadFamily();
-  if(name === 'settings') loadUpdateStatus();
-  if(name === 'logs') loadLogs();
-}
-
-function toggleWssInput(){
-  $('d-wss-wrap').classList.toggle('hidden', $('d-kind').value !== 'xiaozhi_wss');
-}
-
-async function boot(){
-  try {
-    const ov = await api('/api/overview', { silent401: true });
-    const base = ov.public_base_url || window.location.origin;
-    $('ep-gemini-boot').textContent = `GET  ${base}/v1/gemini/bootstrap`;
-    $('ep-gemini-call').textContent = `POST ${base}/v1/tools/call`;
-    $('ep-mcp').textContent = `POST ${base}/mcp`;
-    $('set-music').value = ov.music_server_url || '';
-    $('hdr-stats').replaceChildren(
-      el('span', { className: 'pill' }, `🧰 ${ov.tool_count} công cụ (${ov.pack_count} Pack)`),
-      el('span', { className: 'pill' }, `📱 ${ov.device_count} thiết bị (${ov.xiaozhi_online} WSS Online)`),
-      el('span', { className: 'pill' }, ov.admin_protected ? '🔒 Bảo vệ mật khẩu' : '🏡 Chế độ LAN mở')
-    );
-    $('btn-logout').classList.toggle('hidden', !ov.admin_protected);
-    await Promise.all([loadDevices(), loadPacks()]);
-  } catch(e){
-    if(e && e.status === 401){
-      $('hdr-stats').replaceChildren(el('span', { className: 'pill' }, '🔒 Yêu cầu đăng nhập'));
-      $('admin-pwd').focus();
-    } else if(e && (e.status === 403 || e.status === 429 || e.status === 503)){
-      $('hdr-stats').replaceChildren(el('span', { className: 'pill' }, `⚠️ Bị chặn (${e.status})`));
-    }
-  }
-}
-
-async function loadDevices(){
-  const tb = $('dev-tbody');
-  try {
-    const d = await api('/api/devices');
-    const devices = (d && Array.isArray(d.devices)) ? d.devices : [];
-    if(!devices.length){
-      tb.replaceChildren(
-        el('tr', null, el('td', { colSpan: 4, className: 'muted' }, 'Chưa có thiết bị nào. Thêm Link WSS xiaozhi.me hoặc thiết bị Gemini Live ở trên!'))
-      );
-      return;
-    }
-    const rows = devices.map(x => {
-      const st = (x.status && x.status.state) ? String(x.status.state) : 'offline';
-      const cls = (st === 'online' || st === 'ready') ? 'b-ok' : (st === 'connecting' ? 'b-warn' : 'b-bad');
-      const devId = String(x.id || '');
-      const kidsMode = Boolean(x.kids_mode);
-
-      const tdInfo = el('td', null,
-        el('b', null, x.name || ''),
-        el('div', { className: 'muted' }, `${devId} · thành viên: ${x.active_member || 'chung'}`),
-        x.wss_url_masked ? el('div', { className: 'muted mono-sm mt-4' }, `WSS: ${x.wss_url_masked}`) : null
-      );
-
-      const tdStatus = el('td', null,
-        el('div', null, x.kind || ''),
-        el('span', { className: `badge ${cls}` }, st.toUpperCase()),
-        (x.status && x.status.last_error) ? el('div', { className: 'muted mt-4' }, x.status.last_error) : null
-      );
-
-      const tdMode = el('td', null,
-        kidsMode ? el('span', { className: 'badge b-kid' }, '🛡️ Kids Mode') : null,
-        el('div', { className: 'muted mt-4' }, (x.enabled_packs || []).join(', '))
-      );
-
-      const actions = [];
-      if(x.kind === 'xiaozhi_wss'){
-        actions.push(el('button', {
-          type: 'button',
-          className: 'btn sec sm',
-          dataset: { action: 'reconnect-dev', id: devId },
-        }, 'Kết nối lại'));
-      }
-      actions.push(el('button', {
-        type: 'button',
-        className: 'btn sec sm',
-        dataset: { action: 'rotate-token', id: devId },
-      }, '🔄 Tạo lại Token'));
-      actions.push(el('button', {
-        type: 'button',
-        className: 'btn sec sm',
-        dataset: { action: 'toggle-kids', id: devId, kids: String(!kidsMode) },
-      }, kidsMode ? 'Tắt Kids' : 'Bật Kids'));
-      actions.push(el('button', {
-        type: 'button',
-        className: 'btn dan sm',
-        dataset: { action: 'delete-dev', id: devId },
-      }, 'Xóa'));
-
-      const tdToken = el('td', null,
-        el('div', { className: 'muted mono-sm' }, x.device_token_preview || '(đã ẩn)'),
-        el('div', { className: 'row mt-6' }, actions)
-      );
-
-      return el('tr', null, tdInfo, tdStatus, tdMode, tdToken);
-    });
-    tb.replaceChildren(...rows);
-  } catch(e){
-    tb.replaceChildren(
-      el('tr', null, el('td', { colSpan: 4, className: 'err-text' }, 'Không tải được danh sách thiết bị: ' + e.message))
-    );
-  }
-}
-
-async function addDevice(){
-  const packs = [...document.querySelectorAll('#d-packs input:checked')].map(i => i.value);
-  const body = {
-    name: $('d-name').value.trim() || 'Thiết bị gia đình',
-    kind: $('d-kind').value,
-    wss_url: $('d-wss').value.trim(),
-    enabled_packs: packs,
-    kids_mode: $('d-kids').checked,
-    active_member: $('d-member').value,
-  };
-  setDeviceMsg('Đang thêm thiết bị...', false);
-  try {
-    const j = await api('/api/devices', { method: 'POST', body: JSON.stringify(body) });
-    setDeviceMsg('Đã thêm thiết bị thành công!', false);
-    $('d-name').value = '';
-    $('d-wss').value = '';
-    if(j && j.device && j.device.device_token){
-      showOneTimeToken(j.device.device_token, j.device.name || j.device.id || 'Thiết bị mới', false);
-    }
-    await boot();
-  } catch(e){
-    setDeviceMsg('Lỗi: ' + e.message, true);
-  }
-}
-
-async function reconnectDev(id){
-  try {
-    await api('/api/devices/' + encodeURIComponent(id) + '/reconnect', { method: 'POST' });
-    await loadDevices();
-  } catch(e){
-    setDeviceMsg('Lỗi kết nối lại: ' + e.message, true);
-  }
-}
-
-async function rotateDeviceToken(id){
-  if(!confirm('Tạo lại device_token mới? Token cũ của thiết bị này sẽ bị vô hiệu hóa ngay lập tức.')) return;
-  try {
-    const res = await api('/api/devices/' + encodeURIComponent(id) + '/rotate-token', { method: 'POST' });
-    if(res && res.device_token){
-      showOneTimeToken(res.device_token, res.device_id || id, true);
-    }
-    await loadDevices();
-  } catch(e){
-    setDeviceMsg('Lỗi tạo lại token: ' + e.message, true);
-  }
-}
-
-async function toggleKids(id, km){
-  try {
-    await api('/api/devices/' + encodeURIComponent(id), {
-      method: 'PATCH',
-      body: JSON.stringify({ kids_mode: km }),
-    });
-    await loadDevices();
-  } catch(e){
-    setDeviceMsg('Lỗi cập nhật Kids Mode: ' + e.message, true);
-  }
-}
-
-async function delDev(id){
-  if(!confirm('Xóa thiết bị này?')) return;
-  try {
-    await api('/api/devices/' + encodeURIComponent(id), { method: 'DELETE' });
-    await boot();
-  } catch(e){
-    setDeviceMsg('Lỗi xóa thiết bị: ' + e.message, true);
-  }
-}
-
-async function loadPacks(){
-  const d = await api('/api/packs');
-  allPacks = (d && Array.isArray(d.packs)) ? d.packs : [];
-  allTools = allPacks.flatMap(p => Array.isArray(p.tools) ? p.tools : []);
-
-  $('sb-tool').replaceChildren(
-    ...allTools.map(t => el('option', { value: t.name }, `${t.title_vi} (${t.name})`))
-  );
-  fillSandboxTemplate();
-
-  const packCards = allPacks.map(p => {
-    const toolCards = (p.tools || []).map(t => el('div', { className: 'tool-card' },
-      el('div', null,
-        el('div', { className: 'row justify-between' },
-          el('b', null, t.title_vi || ''),
-          t.kids_safe
-            ? el('span', { className: 'badge b-kid' }, 'Kids Safe')
-            : el('span', { className: 'badge b-warn' }, 'Người lớn')
-        ),
-        el('div', { className: 'muted my-6' }, t.description || '')
-      ),
-      el('div', null,
-        el('div', { className: 'ex' }, `Dùng: "${t.example_prompt || ''}"`),
-        el('button', {
-          type: 'button',
-          className: 'btn sec sm mt-6',
-          dataset: { action: 'pick-sandbox', tool: t.name },
-        }, 'Test thử')
-      )
-    ));
-
-    return el('div', { className: 'card' },
-      el('h2', null,
-        `${p.icon || ''} ${p.name_vi || ''} `,
-        el('span', { className: 'badge b-ok' }, `${p.tool_count || 0} công cụ`)
-      ),
-      el('p', { className: 'muted mt-0' }, p.description_vi || ''),
-      el('div', { className: 'tools-grid' }, toolCards)
-    );
-  });
-  $('packs-container').replaceChildren(...packCards);
-}
-
-function fillSandboxTemplate(){
-  const t = allTools.find(x => x.name === $('sb-tool').value);
-  if(!t) return;
-  const sample = {};
-  const props = (t.parameters && t.parameters.properties) || {};
-  const required = (t.parameters && t.parameters.required) || [];
-  for(const [k, v] of Object.entries(props)){
-    if(required.includes(k)){
-      sample[k] = v.enum ? v.enum[0] : (v.type === 'number' || v.type === 'integer' ? 1 : '');
-    }
-  }
-  $('sb-args').value = JSON.stringify(sample, null, 2);
-}
-
-function pickSandbox(name){
-  $('sb-tool').value = name;
-  fillSandboxTemplate();
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-}
-
-async function runSandbox(){
-  $('sb-out').textContent = 'Đang chạy...';
-  try {
-    const args = JSON.parse($('sb-args').value || '{}');
-    const res = await api('/api/tools/test', {
-      method: 'POST',
-      body: JSON.stringify({
-        tool_name: $('sb-tool').value,
-        args,
-        kids_mode: $('sb-kids').checked,
-      }),
-    });
-    $('sb-out').textContent = (res.text || '') + (res.device_action ? '\n\n[device_action]\n' + JSON.stringify(res.device_action, null, 2) : '');
-  } catch(e){
-    $('sb-out').textContent = 'Lỗi: ' + e.message;
-  }
-}
-
-async function loadFamily(){
-  setFamilyMsg('');
-  try {
-    const q = encodeURIComponent($('fm-search').value.trim());
-    const d = await api('/api/family?q=' + q);
-    const memories = (d && Array.isArray(d.memories)) ? d.memories : [];
-    const reminders = (d && Array.isArray(d.reminders)) ? d.reminders : [];
-    const shopping = (d && Array.isArray(d.shopping)) ? d.shopping : [];
-
-    if(memories.length){
-      $('fm-list').replaceChildren(...memories.map(m => el('div', { className: 'row row-item' },
-        el('div', { className: 'flex-1' },
-          el('span', { className: 'badge b-kid' }, m.member_tag || 'chung'),
-          ' ',
-          el('b', null, m.title || ''),
-          el('div', { className: 'muted' }, m.content || '')
-        ),
-        el('button', {
-          type: 'button',
-          className: 'btn dan sm',
-          dataset: { action: 'del-mem', id: String(m.id) },
-        }, 'Xóa')
-      )));
-    } else {
-      $('fm-list').replaceChildren(el('div', { className: 'muted' }, 'Chưa có ghi nhớ.'));
-    }
-
-    if(reminders.length){
-      $('rem-list').replaceChildren(...reminders.map(r => {
-        const titleNode = el('b', null, r.title || '');
-        return el('div', { className: 'row row-item' },
-          el('div', { className: 'flex-1' },
-            el('span', { className: 'badge b-warn' }, r.member_tag || 'chung'),
-            ' ',
-            r.done ? el('s', null, titleNode) : titleNode,
-            ' ',
-            el('span', { className: 'muted' }, r.due_text || '')
-          ),
-          el('button', {
-            type: 'button',
-            className: 'btn dan sm',
-            dataset: { action: 'del-rem', id: String(r.id) },
-          }, 'Xóa')
-        );
-      }));
-    } else {
-      $('rem-list').replaceChildren(el('div', { className: 'muted' }, 'Chưa có lời nhắc.'));
-    }
-
-    if(shopping.length){
-      $('sh-list').replaceChildren(...shopping.map(s => {
-        const label = `${s.item || ''}${s.qty ? ` (${s.qty})` : ''}`;
-        return el('div', { className: 'row row-item' },
-          el('div', { className: 'flex-1' }, s.done ? el('s', null, label) : label),
-          el('button', {
-            type: 'button',
-            className: 'btn dan sm',
-            dataset: { action: 'del-shop', id: String(s.id) },
-          }, 'Xóa')
-        );
-      }));
-    } else {
-      $('sh-list').replaceChildren(el('div', { className: 'muted' }, 'Danh sách trống.'));
-    }
-  } catch(e){
-    setFamilyMsg('Lỗi tải sổ tay gia đình: ' + e.message);
-  }
-}
-
-async function addMemory(){
-  setFamilyMsg('');
-  try {
-    await api('/api/family/memories', {
-      method: 'POST',
-      body: JSON.stringify({
-        member_tag: $('fm-member').value.trim() || 'chung',
-        title: $('fm-title').value,
-        content: $('fm-content').value,
-      }),
-    });
-    $('fm-title').value = '';
-    $('fm-content').value = '';
-    await loadFamily();
-  } catch(e){
-    setFamilyMsg('Lỗi lưu ghi nhớ: ' + e.message);
-  }
-}
-
-async function delMem(id){
-  setFamilyMsg('');
-  try {
-    await api('/api/family/memories/' + encodeURIComponent(id), { method: 'DELETE' });
-    await loadFamily();
-  } catch(e){
-    setFamilyMsg('Lỗi xóa ghi nhớ: ' + e.message);
-  }
-}
-
-async function addReminder(){
-  setFamilyMsg('');
-  try {
-    await api('/api/family/reminders', {
-      method: 'POST',
-      body: JSON.stringify({
-        member_tag: $('rem-member').value.trim() || 'chung',
-        title: $('rem-title').value,
-        due_text: $('rem-due').value,
-      }),
-    });
-    $('rem-title').value = '';
-    $('rem-due').value = '';
-    await loadFamily();
-  } catch(e){
-    setFamilyMsg('Lỗi thêm lời nhắc: ' + e.message);
-  }
-}
-
-async function delRem(id){
-  setFamilyMsg('');
-  try {
-    await api('/api/family/reminders/' + encodeURIComponent(id), { method: 'DELETE' });
-    await loadFamily();
-  } catch(e){
-    setFamilyMsg('Lỗi xóa lời nhắc: ' + e.message);
-  }
-}
-
-async function addShopping(){
-  setFamilyMsg('');
-  try {
-    await api('/api/family/shopping', {
-      method: 'POST',
-      body: JSON.stringify({
-        item: $('sh-item').value,
-        qty: $('sh-qty').value,
-      }),
-    });
-    $('sh-item').value = '';
-    $('sh-qty').value = '';
-    await loadFamily();
-  } catch(e){
-    setFamilyMsg('Lỗi thêm mục đi chợ: ' + e.message);
-  }
-}
-
-async function delShop(id){
-  setFamilyMsg('');
-  try {
-    await api('/api/family/shopping/' + encodeURIComponent(id), { method: 'DELETE' });
-    await loadFamily();
-  } catch(e){
-    setFamilyMsg('Lỗi xóa mục đi chợ: ' + e.message);
-  }
-}
-
-async function saveSettings(){
-  try {
-    await api('/api/settings', {
-      method: 'POST',
-      body: JSON.stringify({ music_server_url: $('set-music').value }),
-    });
-    await testMusicHealth();
-  } catch(e){
-    $('music-health-out').textContent = 'Lỗi lưu cấu hình: ' + e.message;
-  }
-}
-
-async function testMusicHealth(){
-  $('music-health-out').textContent = 'Đang kiểm tra /health...';
-  try {
-    const r = await api('/api/music/health');
-    $('music-health-out').textContent = JSON.stringify(r, null, 2);
-  } catch(e){
-    $('music-health-out').textContent = 'Lỗi kiểm tra kết nối: ' + e.message;
-  }
-}
-
-function renderUpdateStatus(st){
-  $('set-repo').value = st.github_repo || '';
-  $('btn-upd-apply').disabled = !st.app_update_available || st.updating;
-  $('btn-upd-rollback').disabled = !st.has_previous || st.updating;
-  const b = $('upd-badge');
-  if(st.app_update_available){
-    b.className = 'badge b-warn';
-    b.textContent = `Có bản mới: ${st.app_latest} (hiện tại v${st.app_version})`;
-  } else {
-    b.className = 'badge b-ok';
-    b.textContent = `Hiện tại v${st.app_version}` + (st.supervised ? ' · Supervisor OK' : ' · Chạy trực tiếp');
-  }
-  let txt = `Phiên bản hiện tại : v${st.app_version}\nBản mới nhất       : ${st.app_latest || '(chưa kiểm tra)'}\nSupervisor Auto-RB : ${st.supervised ? 'Bật' : 'Tắt (chạy qua Docker để bật)'}\nCó bản dự phòng    : ${st.has_previous ? 'Có' : 'Chưa'}`;
-  if(st.error) txt += `\nThông báo          : ${st.error}`;
-  if(st.app_release_notes) txt += `\n\n--- Ghi chú phát hành ---\n${st.app_release_notes}`;
-  $('upd-out').textContent = txt;
-}
-
-async function loadUpdateStatus(){
-  try {
-    renderUpdateStatus(await api('/api/updates/status'));
-  } catch(e){
-    $('upd-out').textContent = 'Không tải được trạng thái cập nhật: ' + e.message;
-  }
-}
-
-async function checkUpdates(){
-  $('upd-out').textContent = 'Đang kiểm tra GitHub Releases...';
-  try {
-    renderUpdateStatus(await api('/api/updates/check', { method: 'POST' }));
-  } catch(e){
-    $('upd-out').textContent = 'Lỗi kiểm tra bản mới: ' + e.message;
-  }
-}
-
-async function waitReconnect(){
-  $('upd-out').textContent += '\nĐang khởi động lại server, vui lòng chờ...';
-  for(let i = 0; i < 25; i++){
-    await new Promise(r => setTimeout(r, 1500));
-    try {
-      const r = await fetch('/health', {
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-      });
-      if(r.ok){
-        window.location.reload();
-        return;
-      }
-    } catch(_){}
-  }
-  $('upd-out').textContent += '\nHãy bấm F5 để tải lại trang.';
-}
-
-async function applyAppUpdate(){
-  if(!confirm('Tải bản mới, kiểm tra SHA-256 + self-test và khởi động lại Portal?')) return;
-  $('upd-out').textContent = 'Đang tải gói cập nhật, kiểm tra SHA-256 và chạy self-test...';
-  try {
-    const r = await api('/api/updates/app', { method: 'POST' });
-    $('upd-out').textContent = JSON.stringify(r, null, 2);
-    if(r && r.ok && r.restarting) waitReconnect();
-  } catch(e){
-    $('upd-out').textContent = 'Lỗi cập nhật: ' + e.message;
-  }
-}
-
-async function rollbackApp(){
-  if(!confirm('Khôi phục về phiên bản trước đó và khởi động lại?')) return;
-  try {
-    const r = await api('/api/updates/rollback', { method: 'POST' });
-    $('upd-out').textContent = JSON.stringify(r, null, 2);
-    if(r && r.ok && r.restarting) waitReconnect();
-  } catch(e){
-    $('upd-out').textContent = 'Lỗi rollback: ' + e.message;
-  }
-}
-
-async function loadLogs(){
-  const tb = $('logs-tbody');
-  try {
-    const d = await api('/api/logs?limit=60');
-    const logs = (d && Array.isArray(d.logs)) ? d.logs : [];
-    if(!logs.length){
-      tb.replaceChildren(
-        el('tr', null, el('td', { colSpan: 5, className: 'muted' }, 'Chưa có nhật ký gọi công cụ.'))
-      );
-      return;
-    }
-    const rows = logs.map(l => el('tr', null,
-      el('td', { className: 'muted' }, l.created_at || ''),
-      el('td', null,
-        (l.device_id || '') + ' ',
-        el('span', { className: 'badge b-kid' }, l.gateway || '')
-      ),
-      el('td', null, el('b', null, l.tool_name || '')),
-      el('td', null, el('span', { className: 'badge ' + (l.ok ? 'b-ok' : 'b-bad') }, `${l.ok ? 'OK' : 'ERR'} (${l.latency_ms}ms)`)),
-      el('td', { className: 'muted' }, l.summary || '')
-    ));
-    tb.replaceChildren(...rows);
-  } catch(e){
-    tb.replaceChildren(
-      el('tr', null, el('td', { colSpan: 5, className: 'err-text' }, 'Lỗi tải nhật ký: ' + e.message))
-    );
-  }
-}
-
-function bindEvents(){
-  $('main-nav').addEventListener('click', e => {
-    const btn = e.target.closest('button[data-tab]');
-    if(btn) showTab(btn.dataset.tab);
-  });
-
-  $('btn-logout').addEventListener('click', logoutAdmin);
-  $('auth-form').addEventListener('submit', e => {
-    e.preventDefault();
-    loginAdmin();
-  });
-
-  $('d-kind').addEventListener('change', toggleWssInput);
-  $('btn-add-device').addEventListener('click', addDevice);
-  $('btn-refresh-devices').addEventListener('click', loadDevices);
-  $('btn-token-copy').addEventListener('click', copyOneTimeToken);
-  $('btn-token-close').addEventListener('click', hideOneTimeToken);
-
-  $('dev-tbody').addEventListener('click', e => {
-    const btn = e.target.closest('button[data-action]');
-    if(!btn) return;
-    const { action, id, kids } = btn.dataset;
-    if(action === 'reconnect-dev') reconnectDev(id);
-    else if(action === 'rotate-token') rotateDeviceToken(id);
-    else if(action === 'toggle-kids') toggleKids(id, kids === 'true');
-    else if(action === 'delete-dev') delDev(id);
-  });
-
-  $('sb-tool').addEventListener('change', fillSandboxTemplate);
-  $('btn-run-sandbox').addEventListener('click', runSandbox);
-  $('packs-container').addEventListener('click', e => {
-    const btn = e.target.closest('button[data-action="pick-sandbox"]');
-    if(btn) pickSandbox(btn.dataset.tool);
-  });
-
-  $('btn-add-memory').addEventListener('click', addMemory);
-  $('fm-search').addEventListener('input', () => {
-    clearTimeout(fmSearchTimer);
-    fmSearchTimer = setTimeout(loadFamily, 180);
-  });
-  $('btn-add-reminder').addEventListener('click', addReminder);
-  $('btn-add-shopping').addEventListener('click', addShopping);
-  $('tab-family').addEventListener('click', e => {
-    const btn = e.target.closest('button[data-action]');
-    if(!btn) return;
-    const { action, id } = btn.dataset;
-    if(action === 'del-mem') delMem(id);
-    else if(action === 'del-rem') delRem(id);
-    else if(action === 'del-shop') delShop(id);
-  });
-
-  $('btn-save-music').addEventListener('click', saveSettings);
-  $('btn-test-music').addEventListener('click', testMusicHealth);
-  $('btn-upd-check').addEventListener('click', checkUpdates);
-  $('btn-upd-apply').addEventListener('click', applyAppUpdate);
-  $('btn-upd-rollback').addEventListener('click', rollbackApp);
-
-  $('btn-refresh-logs').addEventListener('click', loadLogs);
-}
-
-bindEvents();
-toggleWssInput();
-boot();
-</script>
+<script type="module" src="/static/app.js?v=__APP_VERSION__" nonce="__CSP_NONCE__"></script>
 </body>
 </html>

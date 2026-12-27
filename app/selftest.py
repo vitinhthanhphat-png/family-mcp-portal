@@ -4,15 +4,40 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import sys
+from pathlib import Path
 
 from app import __version__
 from app.core.math_sandbox import solve_math_isolated
 from app.core.registry import PluginRegistry
 from app.core.updater import compare_semver, parse_sha256sums, valid_github_repo
 from app.core.vietnamese import describe_vietnamese_date, solar_to_lunar
+from app.parental.adapters.adb_tv import parse_adb_probe_output
+from app.parental.policy_engine import evaluate_child_policy
 from app.plugins import register_all_packs
 from app.plugins.pack2_study_stem import _safe_parse
+
+
+def _check_web_assets() -> None:
+    web_dir = Path(__file__).resolve().parent / "web"
+    index_path = web_dir / "index.html"
+    static_dir = web_dir / "static"
+    if not index_path.is_file() or not (static_dir / "app.js").is_file() or not (static_dir / "styles.css").is_file():
+        raise RuntimeError("Missing required modular Web UI assets under app/web/static/")
+
+    html = index_path.read_text(encoding="utf-8")
+    if html.count('nonce="__CSP_NONCE__"') != 2:
+        raise RuntimeError("app/web/index.html must contain exactly 2 CSP nonces")
+
+    forbidden = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "localStorage")
+    for p in [index_path, *sorted(static_dir.glob("*.js"))]:
+        txt = p.read_text(encoding="utf-8")
+        for bad in forbidden:
+            if bad in txt:
+                raise RuntimeError(f"Forbidden XSS/storage token {bad!r} in {p.name}")
+        if p.suffix == ".html" and re.search(r"\bon(?:click|change|input|error|load|submit)\s*=", txt, re.I):
+            raise RuntimeError(f"Forbidden inline event handler in {p.name}")
 
 
 def run_selftest() -> None:
@@ -50,10 +75,45 @@ def run_selftest() -> None:
     if not solved.get("ok") or "2" not in str(solved.get("text", "")) or "3" not in str(solved.get("text", "")):
         raise RuntimeError(f"Isolated math solver returned unexpected result: {solved!r}")
 
+    # Confirm 5 packs / 26 tools registered and Kids Mode strips Pack 5 admin tools
     reg = PluginRegistry()
     register_all_packs(reg)
-    if len(reg.list_all_tools()) < 18:
-        raise RuntimeError(f"Expected >= 18 tools, got {len(reg.list_all_tools())}")
+    if len(reg.list_all_tools()) < 26:
+        raise RuntimeError(f"Expected >= 26 tools, got {len(reg.list_all_tools())}")
+    kids_names = {t.name for t in reg.get_tools_for_device(["parental_control"], kids_mode=True)}
+    if "parental_control_device" in kids_names or "parental_my_time" not in kids_names:
+        raise RuntimeError(f"Pack 5 Kids Mode filter mismatch: {kids_names!r}")
+
+    # Confirm midnight-crossing bedtime evaluation in Asia/Ho_Chi_Minh (2026-12-27 16:00 UTC == 23:00 VN)
+    ev = evaluate_child_policy(
+        child={"id": "chd_test", "is_paused": False, "manual_mode": ""},
+        policy={"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+        schedules=[
+            {
+                "label": "Giờ ngủ",
+                "kind": "bedtime",
+                "days_mask": "1,2,3,4,5,6,7",
+                "start_hhmm": "21:30",
+                "end_hhmm": "06:30",
+                "action": "block_all",
+                "enabled": True,
+            }
+        ],
+        now_utc=dt.datetime(2026, 12, 27, 16, 0, tzinfo=dt.timezone.utc),
+        tz_name="Asia/Ho_Chi_Minh",
+    )
+    if ev.effective_mode != "sleep" or ev.network_action != "block_all":
+        raise RuntimeError(f"Unexpected midnight bedtime evaluation: {ev!r}")
+
+    # Confirm pure ADB dumpsys parser works without adb_shell dependency
+    parsed = parse_adb_probe_output(
+        "  mWakefulness=Awake\n",
+        "  mCurrentFocus=Window{abc u0 com.google.android.youtube.tv/com.google.android.apps.youtube.tv.activity.ShellActivity}\n",
+    )
+    if not parsed["awake"] or parsed["foreground_package"] != "com.google.android.youtube.tv":
+        raise RuntimeError(f"ADB probe parser failed: {parsed!r}")
+
+    _check_web_assets()
 
 
 if __name__ == "__main__":

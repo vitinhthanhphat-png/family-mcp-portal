@@ -1,0 +1,141 @@
+{
+  "version": 1,
+  "timezone": "Asia/Ho_Chi_Minh",
+  "vectors": [
+    {
+      "name": "before_bedtime_2129_vn_free",
+      "now_utc": "2026-12-28T14:29:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5", "blocked_services": ["tiktok"]},
+      "schedules": [
+        {"label": "Giờ học", "kind": "study_focus", "days_mask": "1,2,3,4,5", "start_hhmm": "19:30", "end_hhmm": "21:00", "action": "block_entertainment", "enabled": true},
+        {"label": "Giờ ngủ", "kind": "bedtime", "days_mask": "1,2,3,4,5,6,7", "start_hhmm": "21:30", "end_hhmm": "06:30", "action": "block_all", "enabled": true}
+      ],
+      "used_seconds": 1200,
+      "bonus_minutes": 0,
+      "expected_mode": "free",
+      "expected_network": "allow",
+      "expected_date_local": "2026-12-28"
+    },
+    {
+      "name": "exact_bedtime_start_2130_vn",
+      "now_utc": "2026-12-28T14:30:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [
+        {"label": "Giờ ngủ", "kind": "bedtime", "days_mask": "1,2,3,4,5,6,7", "start_hhmm": "21:30", "end_hhmm": "06:30", "action": "block_all", "enabled": true}
+      ],
+      "used_seconds": 600,
+      "bonus_minutes": 0,
+      "expected_mode": "sleep",
+      "expected_network": "block_all",
+      "expected_date_local": "2026-12-28"
+    },
+    {
+      "name": "midnight_crossing_0000_vn_resets_date_but_stays_sleep",
+      "now_utc": "2026-12-28T17:00:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [
+        {"label": "Giờ ngủ", "kind": "bedtime", "days_mask": "1", "start_hhmm": "21:30", "end_hhmm": "06:30", "action": "block_all", "enabled": true}
+      ],
+      "used_seconds": 0,
+      "bonus_minutes": 0,
+      "expected_mode": "sleep",
+      "expected_network": "block_all",
+      "expected_date_local": "2026-12-29"
+    },
+    {
+      "name": "midnight_crossing_0629_vn_still_sleep",
+      "now_utc": "2026-12-28T23:29:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [
+        {"label": "Giờ ngủ", "kind": "bedtime", "days_mask": "1", "start_hhmm": "21:30", "end_hhmm": "06:30", "action": "block_all", "enabled": true}
+      ],
+      "used_seconds": 0,
+      "bonus_minutes": 0,
+      "expected_mode": "sleep",
+      "expected_network": "block_all",
+      "expected_date_local": "2026-12-29"
+    },
+    {
+      "name": "midnight_crossing_0630_vn_wakes_up",
+      "now_utc": "2026-12-28T23:30:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [
+        {"label": "Giờ ngủ", "kind": "bedtime", "days_mask": "1", "start_hhmm": "21:30", "end_hhmm": "06:30", "action": "block_all", "enabled": true}
+      ],
+      "used_seconds": 0,
+      "bonus_minutes": 0,
+      "expected_mode": "free",
+      "expected_network": "allow",
+      "expected_date_local": "2026-12-29"
+    },
+    {
+      "name": "weekday_quota_exhausted_at_60m",
+      "now_utc": "2026-12-28T10:00:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [],
+      "used_seconds": 3600,
+      "bonus_minutes": 0,
+      "expected_mode": "quota_exceeded",
+      "expected_network": "block_entertainment",
+      "expected_date_local": "2026-12-28"
+    },
+    {
+      "name": "bonus_15m_restores_free_when_used_60m",
+      "now_utc": "2026-12-28T10:00:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [],
+      "used_seconds": 3600,
+      "bonus_minutes": 15,
+      "expected_mode": "free",
+      "expected_network": "allow",
+      "expected_date_local": "2026-12-28"
+    },
+    {
+      "name": "weekend_sunday_uses_120m_limit",
+      "now_utc": "2026-12-27T08:00:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [],
+      "used_seconds": 5400,
+      "bonus_minutes": 0,
+      "expected_mode": "free",
+      "expected_network": "allow",
+      "expected_date_local": "2026-12-27"
+    },
+    {
+      "name": "precedence_manual_lock_beats_study_and_free",
+      "now_utc": "2026-12-28T13:00:00+00:00",
+      "child": {"id": "chd_1", "is_paused": true, "manual_mode": "locked"},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [
+        {"label": "Giờ học", "kind": "study_focus", "days_mask": "1,2,3,4,5", "start_hhmm": "19:30", "end_hhmm": "21:00", "action": "block_entertainment", "enabled": true}
+      ],
+      "used_seconds": 0,
+      "bonus_minutes": 0,
+      "expected_mode": "locked",
+      "expected_network": "block_all",
+      "expected_date_local": "2026-12-28"
+    },
+    {
+      "name": "study_focus_schedule_2000_vn",
+      "now_utc": "2026-12-28T13:00:00+00:00",
+      "child": {"id": "chd_1", "is_paused": false, "manual_mode": ""},
+      "policy": {"daily_limit_minutes": 60, "weekend_limit_minutes": 120, "school_days_mask": "1,2,3,4,5"},
+      "schedules": [
+        {"label": "Giờ học", "kind": "study_focus", "days_mask": "1,2,3,4,5", "start_hhmm": "19:30", "end_hhmm": "21:00", "action": "block_entertainment", "enabled": true}
+      ],
+      "used_seconds": 600,
+      "bonus_minutes": 0,
+      "expected_mode": "study",
+      "expected_network": "block_entertainment",
+      "expected_date_local": "2026-12-28"
+    }
+  ]
+}
