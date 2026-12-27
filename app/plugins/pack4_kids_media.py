@@ -10,13 +10,18 @@ Pack 4 — Giải trí, Thiếu nhi & Nhạc R1 (kids_media):
 
 from __future__ import annotations
 
+import json
 import random
 from typing import Any
+from urllib.parse import quote_plus, urlparse
 
 import httpx
 
 from app.core.plugin_base import ToolContext, ToolDefinition, ToolPackInfo, ToolResult
 from app.core.registry import PluginRegistry
+from app.security import fetch_bounded_bytes, redact_secrets, validate_outbound_url
+
+MAX_MUSIC_HTTP_BYTES = 512 * 1024
 
 PACK_INFO = ToolPackInfo(
     id="kids_media",
@@ -157,30 +162,75 @@ def _join_music_url(base: str, path: str) -> str:
     return base.rstrip("/") + "/" + path.lstrip("/")
 
 
-async def _handle_music_play(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    base = ctx.music_server_url()
-    if not base:
-        return ToolResult(
-            text="Chưa cấu hình địa chỉ TechshareVN-Music-Server-for-AI (MUSIC_SERVER_URL). Hãy nhập trong tab 'Nhạc R1 & Cài đặt' trên Web Portal.",
-            ok=False,
+def _validated_music_base(ctx: ToolContext) -> tuple[str | None, str | None]:
+    raw_base = ctx.music_server_url()
+    if not raw_base:
+        return (
+            None,
+            "Chưa cấu hình địa chỉ TechshareVN-Music-Server-for-AI (MUSIC_SERVER_URL). Hãy nhập trong tab 'Nhạc R1 & Cài đặt' trên Web Portal.",
         )
-    song = str(args.get("song") or args.get("query") or "").strip()
-    artist = str(args.get("artist") or "").strip()
+    try:
+        validated = validate_outbound_url(
+            raw_base,
+            allowed_schemes=("http", "https"),
+            block_private=ctx.settings.block_private_upstreams,
+        ).rstrip("/")
+    except ValueError as exc:
+        return None, redact_secrets(f"Địa chỉ Music Server không hợp lệ hoặc bị chặn: {exc}")
+    return validated, None
+
+
+def _validate_audio_action_url(raw_url: str, base: str) -> str | None:
+    u = (raw_url or "").strip()
+    if not u:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in u):
+        return None
+    if u.startswith("/") and not u.startswith("//"):
+        u = _join_music_url(base, u)
+    low = u.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        return None
+    try:
+        parsed = urlparse(u)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return u
+
+
+async def _handle_music_play(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    base, err = _validated_music_base(ctx)
+    if err or not base:
+        return ToolResult(text=err or "Chưa cấu hình MUSIC_SERVER_URL.", ok=False)
+    song = str(args.get("song") or args.get("query") or "").strip()[:160]
+    artist = str(args.get("artist") or "").strip()[:120]
     prefer_local = bool(args.get("prefer_local", False))
     if not song:
         return ToolResult(text="Vui lòng nói tên bài hát hoặc ca sĩ cần mở.", ok=False)
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
         # 1. Optional local library check first
         if prefer_local:
-            lr = await client.get(_join_music_url(base, "/library/find"), params={"q": f"{song} {artist}".strip()})
-            if lr.status_code == 200:
-                ldata = lr.json()
+            lstatus, lbody, _ = await fetch_bounded_bytes(
+                client,
+                "GET",
+                _join_music_url(base, "/library/find"),
+                max_bytes=MAX_MUSIC_HTTP_BYTES,
+                params={"q": f"{song} {artist}".strip()},
+                follow_redirects=False,
+            )
+            if lstatus == 200:
+                ldata = json.loads(lbody.decode("utf-8", errors="replace"))
                 if isinstance(ldata, dict) and ldata.get("audio_url"):
-                    title = ldata.get("title") or song
-                    aurl = ldata["audio_url"]
-                    if aurl.startswith("/"):
-                        aurl = _join_music_url(base, aurl)
+                    title = str(ldata.get("title") or song).strip()
+                    aurl = _validate_audio_action_url(str(ldata["audio_url"]), base)
+                    if not aurl:
+                        return ToolResult(
+                            text="Kho nhạc gia đình trả về đường dẫn phát không hợp lệ (chỉ chấp nhận http:// hoặc https://).",
+                            ok=False,
+                        )
                     return ToolResult(
                         text=f"Đang mở bài '{title}' từ kho nhạc gia đình.",
                         data={"title": title, "audio_url": aurl, "source": "library"},
@@ -188,18 +238,33 @@ async def _handle_music_play(args: dict[str, Any], ctx: ToolContext) -> ToolResu
                     )
 
         # 2. Primary YouTube search + MP3 stream URL via R1 Music Server (/stream_pcm)
-        r = await client.get(_join_music_url(base, "/stream_pcm"), params={"song": song, "artist": artist})
-        r.raise_for_status()
-        info = r.json()
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            _join_music_url(base, "/stream_pcm"),
+            max_bytes=MAX_MUSIC_HTTP_BYTES,
+            params={"song": song, "artist": artist},
+            follow_redirects=False,
+        )
+        if status_code >= 400:
+            return ToolResult(text=f"Music Server R1 trả về lỗi HTTP {status_code}.", ok=False)
+        info = json.loads(body.decode("utf-8", errors="replace"))
 
-    audio_url = str(info.get("audio_url") or "").strip()
+    if not isinstance(info, dict):
+        return ToolResult(text="Phản hồi từ Music Server R1 không đúng định dạng.", ok=False)
+
+    raw_audio_url = str(info.get("audio_url") or "").strip()
     title = str(info.get("title") or song).strip()
     found_artist = str(info.get("artist") or artist).strip()
-    if not audio_url:
+    if not raw_audio_url:
         return ToolResult(text=f"Music Server R1 không tìm thấy bài '{song}' lúc này.", ok=False)
 
-    if audio_url.startswith("/"):
-        audio_url = _join_music_url(base, audio_url)
+    audio_url = _validate_audio_action_url(raw_audio_url, base)
+    if not audio_url:
+        return ToolResult(
+            text="Music Server R1 trả về đường dẫn phát không an toàn (chỉ chấp nhận http:// hoặc https://).",
+            ok=False,
+        )
 
     by = f" - {found_artist}" if found_artist else ""
     return ToolResult(
@@ -210,55 +275,82 @@ async def _handle_music_play(args: dict[str, Any], ctx: ToolContext) -> ToolResu
 
 
 async def _handle_music_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    base = ctx.music_server_url()
-    if not base:
-        return ToolResult(
-            text="Chưa cấu hình MUSIC_SERVER_URL (TechshareVN-Music-Server-for-AI) trong Cài đặt Portal.",
-            ok=False,
-        )
-    query = str(args.get("query") or "").strip()
+    base, err = _validated_music_base(ctx)
+    if err or not base:
+        return ToolResult(text=err or "Chưa cấu hình MUSIC_SERVER_URL.", ok=False)
+    query = str(args.get("query") or "").strip()[:160]
     limit = max(1, min(int(args.get("limit") or 5), 10))
     if not query:
         return ToolResult(text="Vui lòng nhập tên bài hát hoặc thể loại cần tìm.", ok=False)
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-        r = await client.get(_join_music_url(base, "/search"), params={"q": query, "n": limit})
-        r.raise_for_status()
-        items = r.json()
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            _join_music_url(base, "/search"),
+            max_bytes=MAX_MUSIC_HTTP_BYTES,
+            params={"q": query, "n": limit},
+            follow_redirects=False,
+        )
+        if status_code >= 400:
+            return ToolResult(text=f"Music Server R1 trả về lỗi HTTP {status_code}.", ok=False)
+        items = json.loads(body.decode("utf-8", errors="replace"))
 
     if not isinstance(items, list) or not items:
         return ToolResult(text=f"Không tìm thấy bài hát nào cho '{query}'.", ok=False)
     lines = [f"Tìm thấy {len(items[:limit])} bài hát cho '{query}':"]
     cleaned: list[dict[str, Any]] = []
     for i, it in enumerate(items[:limit], 1):
-        vid = it.get("id", "")
-        title = it.get("title", "")
-        channel = it.get("channel") or it.get("artist") or ""
-        stream_url = _join_music_url(base, f"/stream.mp3?id={vid}") if vid else ""
+        if not isinstance(it, dict):
+            continue
+        vid = str(it.get("id") or "").strip()
+        title = str(it.get("title") or "")
+        channel = str(it.get("channel") or it.get("artist") or "")
+        stream_url = _join_music_url(base, f"/stream.mp3?id={quote_plus(vid)}") if vid else ""
         cleaned.append({"id": vid, "title": title, "artist": channel, "audio_url": stream_url})
         lines.append(f"{i}. {title}" + (f" ({channel})" if channel else ""))
+    if not cleaned:
+        return ToolResult(text=f"Không tìm thấy bài hát nào cho '{query}'.", ok=False)
     return ToolResult(text="\n".join(lines), data={"items": cleaned})
 
 
 async def _handle_radio_play(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    base = ctx.music_server_url()
-    if not base:
-        return ToolResult(text="Chưa cấu hình MUSIC_SERVER_URL để phát Radio.", ok=False)
-    query = str(args.get("query") or "vietnam").strip()
-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-        r = await client.get(_join_music_url(base, "/radio"), params={"q": query})
-        r.raise_for_status()
-        stations = r.json()
+    base, err = _validated_music_base(ctx)
+    if err or not base:
+        return ToolResult(text=err or "Chưa cấu hình MUSIC_SERVER_URL để phát Radio.", ok=False)
+    query = str(args.get("query") or "vietnam").strip()[:120]
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=False) as client:
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            _join_music_url(base, "/radio"),
+            max_bytes=MAX_MUSIC_HTTP_BYTES,
+            params={"q": query},
+            follow_redirects=False,
+        )
+        if status_code >= 400:
+            return ToolResult(text=f"Music Server R1 trả về lỗi HTTP {status_code}.", ok=False)
+        stations = json.loads(body.decode("utf-8", errors="replace"))
     if not isinstance(stations, list) or not stations:
         return ToolResult(text=f"Không tìm thấy kênh radio nào khớp '{query}'.", ok=False)
-    top = stations[:5]
+    top = [st for st in stations[:5] if isinstance(st, dict)]
+    if not top:
+        return ToolResult(text=f"Không tìm thấy kênh radio nào khớp '{query}'.", ok=False)
     first = top[0]
-    stream_url = first.get("url") or first.get("stream_url") or ""
-    name = first.get("name") or first.get("title") or query
+    raw_stream_url = str(first.get("url") or first.get("stream_url") or "").strip()
+    name = str(first.get("name") or first.get("title") or query)
+    action: dict[str, Any] | None = None
+    if raw_stream_url:
+        safe_stream_url = _validate_audio_action_url(raw_stream_url, base)
+        if not safe_stream_url:
+            return ToolResult(
+                text="Kênh Radio trả về đường dẫn phát không an toàn (chỉ chấp nhận http:// hoặc https://).",
+                ok=False,
+            )
+        action = {"type": "play_audio", "url": safe_stream_url, "title": name}
     lines = [f"📻 Kênh Radio tìm thấy cho '{query}':"]
     for i, st in enumerate(top, 1):
         lines.append(f"{i}. {st.get('name') or st.get('title', 'Radio')}")
-    action = {"type": "play_audio", "url": stream_url, "title": name} if stream_url else None
     return ToolResult(text="\n".join(lines), data={"stations": top}, device_action=action)
 
 

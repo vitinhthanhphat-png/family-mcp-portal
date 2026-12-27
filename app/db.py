@@ -4,21 +4,36 @@
 from __future__ import annotations
 
 import datetime as dt
+import hmac
 import json
+import os
+import re
 import secrets
 import sqlite3
 import threading
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from app.core.vietnamese import remove_diacritics
+from app.security import hash_device_token, make_token_preview
 
 DEFAULT_PACKS = ["vietnam_life", "study_stem", "family_hub", "kids_media"]
+
+MAX_DEVICES = 50
+MAX_MEMORIES = 500
+MAX_REMINDERS = 200
+MAX_SHOPPING_ITEMS = 200
+
+_FTS_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class Database:
@@ -30,10 +45,22 @@ class Database:
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._harden_db_permissions()
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _harden_db_permissions(self) -> None:
+        if os.name != "posix":
+            return
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            if p.exists():
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -48,6 +75,8 @@ class Database:
                     kind TEXT NOT NULL CHECK(kind IN ('xiaozhi_wss', 'gemini_client', 'mcp_client')),
                     wss_url TEXT DEFAULT '',
                     device_token TEXT NOT NULL UNIQUE,
+                    device_token_hash TEXT NOT NULL DEFAULT '',
+                    token_preview TEXT NOT NULL DEFAULT '',
                     enabled_packs_json TEXT NOT NULL,
                     kids_mode INTEGER NOT NULL DEFAULT 0,
                     active_member TEXT NOT NULL DEFAULT 'chung',
@@ -120,7 +149,38 @@ class Database:
                 );
                 """
             )
+            self._migrate_device_tokens(cur)
             self._conn.commit()
+
+    def _migrate_device_tokens(self, cur: sqlite3.Cursor) -> None:
+        """Add hashed-token columns if upgrading from legacy DB and scrub plaintext tokens."""
+        cols = {row["name"] for row in cur.execute("PRAGMA table_info(devices)").fetchall()}
+        if "device_token_hash" not in cols:
+            cur.execute("ALTER TABLE devices ADD COLUMN device_token_hash TEXT NOT NULL DEFAULT ''")
+        if "token_preview" not in cols:
+            cur.execute("ALTER TABLE devices ADD COLUMN token_preview TEXT NOT NULL DEFAULT ''")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(device_token_hash)")
+
+        rows = cur.execute(
+            "SELECT id, device_token, device_token_hash, token_preview FROM devices"
+        ).fetchall()
+        for row in rows:
+            raw_tok = str(row["device_token"] or "")
+            tok_hash = str(row["device_token_hash"] or "")
+            preview = str(row["token_preview"] or "")
+            if raw_tok and not raw_tok.startswith("sha256:"):
+                h = hash_device_token(raw_tok)
+                prev = preview or make_token_preview(raw_tok)
+                cur.execute(
+                    "UPDATE devices SET device_token=?, device_token_hash=?, token_preview=? WHERE id=?",
+                    (f"sha256:{h}", h, prev, row["id"]),
+                )
+            elif raw_tok.startswith("sha256:") and not tok_hash:
+                h = raw_tok[len("sha256:") :]
+                cur.execute(
+                    "UPDATE devices SET device_token_hash=? WHERE id=?",
+                    (h, row["id"]),
+                )
 
     # ----- App Settings -----
     def get_setting(self, key: str, default: str = "") -> str:
@@ -144,7 +204,7 @@ class Database:
             "name": row["name"],
             "kind": row["kind"],
             "wss_url": row["wss_url"],
-            "device_token": row["device_token"],
+            "device_token_preview": row["token_preview"],
             "enabled_packs": json.loads(row["enabled_packs_json"]),
             "kids_mode": bool(row["kids_mode"]),
             "active_member": row["active_member"],
@@ -165,9 +225,18 @@ class Database:
     def get_device_by_token(self, token: str) -> dict[str, Any] | None:
         if not token:
             return None
+        tok_hash = hash_device_token(token)
         with self._lock:
-            row = self._conn.execute("SELECT * FROM devices WHERE device_token=?", (token,)).fetchone()
-            return self._row_to_device(row) if row else None
+            row = self._conn.execute(
+                "SELECT * FROM devices WHERE device_token_hash=?",
+                (tok_hash,),
+            ).fetchone()
+            if not row:
+                return None
+            stored_hash = str(row["device_token_hash"] or "")
+            if not stored_hash or not hmac.compare_digest(stored_hash, tok_hash):
+                return None
+            return self._row_to_device(row)
 
     def create_device(
         self,
@@ -180,18 +249,26 @@ class Database:
     ) -> dict[str, Any]:
         now = utc_now_iso()
         dev_id = f"dev_{uuid.uuid4().hex[:10]}"
-        token = f"fmp_{secrets.token_urlsafe(24)}"
+        raw_token = f"fmp_{secrets.token_urlsafe(24)}"
+        tok_hash = hash_device_token(raw_token)
+        preview = make_token_preview(raw_token)
         packs = enabled_packs if enabled_packs is not None else list(DEFAULT_PACKS)
         with self._lock:
+            count = self._conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+            if count >= MAX_DEVICES:
+                raise ValueError(f"Đã đạt giới hạn tối đa {MAX_DEVICES} thiết bị.")
             self._conn.execute(
-                "INSERT INTO devices(id, name, kind, wss_url, device_token, enabled_packs_json, "
-                "kids_mode, active_member, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO devices(id, name, kind, wss_url, device_token, device_token_hash, token_preview, "
+                "enabled_packs_json, kids_mode, active_member, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     dev_id,
                     name.strip() or "Thiết bị mới",
                     kind,
                     wss_url.strip(),
-                    token,
+                    f"sha256:{tok_hash}",
+                    tok_hash,
+                    preview,
                     json.dumps(packs),
                     1 if kids_mode else 0,
                     active_member.strip() or "chung",
@@ -200,7 +277,30 @@ class Database:
                 ),
             )
             self._conn.commit()
-        return self.get_device(dev_id)  # type: ignore[return-value]
+        dev = self.get_device(dev_id)
+        assert dev is not None
+        dev["device_token"] = raw_token
+        dev["device_token_preview"] = preview
+        return dev
+
+    def rotate_device_token(self, device_id: str) -> dict[str, Any] | None:
+        raw_token = f"fmp_{secrets.token_urlsafe(24)}"
+        tok_hash = hash_device_token(raw_token)
+        preview = make_token_preview(raw_token)
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE devices SET device_token=?, device_token_hash=?, token_preview=?, updated_at=? WHERE id=?",
+                (f"sha256:{tok_hash}", tok_hash, preview, now, device_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return {
+            "device_id": device_id,
+            "device_token": raw_token,
+            "device_token_preview": preview,
+        }
 
     def update_device(self, device_id: str, **fields: Any) -> dict[str, Any] | None:
         existing = self.get_device(device_id)
@@ -248,6 +348,9 @@ class Database:
                 )
                 self._conn.execute("DELETE FROM family_memories_fts WHERE memory_id=?", (mem_id,))
             else:
+                count = self._conn.execute("SELECT COUNT(*) FROM family_memories").fetchone()[0]
+                if count >= MAX_MEMORIES:
+                    raise ValueError(f"Sổ nhớ gia đình đã đạt giới hạn tối đa {MAX_MEMORIES} mục.")
                 mem_id = f"mem_{uuid.uuid4().hex[:10]}"
                 created_at = now
                 self._conn.execute(
@@ -270,50 +373,64 @@ class Database:
             "updated_at": now,
         }
 
+    def _search_memories_like_locked(self, q_norm: str, m_clean: str, limit: int) -> list[sqlite3.Row]:
+        like = f"%{_escape_like(q_norm)}%"
+        if m_clean:
+            return self._conn.execute(
+                "SELECT * FROM family_memories WHERE norm_text LIKE ? ESCAPE '\\' "
+                "AND member_tag IN (?, 'chung') "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (like, m_clean, limit),
+            ).fetchall()
+        return self._conn.execute(
+            "SELECT * FROM family_memories WHERE norm_text LIKE ? ESCAPE '\\' "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (like, limit),
+        ).fetchall()
+
     def search_memories(
         self, query: str = "", member_tag: str = "", limit: int = 12
     ) -> list[dict[str, Any]]:
-        q_norm = remove_diacritics(query)
+        q_norm = remove_diacritics(query).strip()
         m_clean = member_tag.strip().lower()
+        safe_limit = max(1, min(int(limit), 100))
         with self._lock:
             if not q_norm:
                 if m_clean:
                     rows = self._conn.execute(
                         "SELECT * FROM family_memories WHERE member_tag IN (?, 'chung') "
                         "ORDER BY updated_at DESC LIMIT ?",
-                        (m_clean, limit),
+                        (m_clean, safe_limit),
                     ).fetchall()
                 else:
                     rows = self._conn.execute(
-                        "SELECT * FROM family_memories ORDER BY updated_at DESC LIMIT ?", (limit,)
+                        "SELECT * FROM family_memories ORDER BY updated_at DESC LIMIT ?", (safe_limit,)
                     ).fetchall()
             else:
-                tokens = [t for t in q_norm.split() if len(t) >= 2]
-                fts_query = " OR ".join(f'"{t}"*' for t in tokens[:8]) if tokens else f'"{q_norm}"*'
-                try:
-                    if m_clean:
-                        rows = self._conn.execute(
-                            "SELECT m.* FROM family_memories m "
-                            "JOIN family_memories_fts f ON m.id = f.memory_id "
-                            "WHERE family_memories_fts MATCH ? AND m.member_tag IN (?, 'chung') "
-                            "ORDER BY bm25(family_memories_fts), m.updated_at DESC LIMIT ?",
-                            (fts_query, m_clean, limit),
-                        ).fetchall()
-                    else:
-                        rows = self._conn.execute(
-                            "SELECT m.* FROM family_memories m "
-                            "JOIN family_memories_fts f ON m.id = f.memory_id "
-                            "WHERE family_memories_fts MATCH ? "
-                            "ORDER BY bm25(family_memories_fts), m.updated_at DESC LIMIT ?",
-                            (fts_query, limit),
-                        ).fetchall()
-                except sqlite3.OperationalError:
-                    like = f"%{q_norm}%"
-                    rows = self._conn.execute(
-                        "SELECT * FROM family_memories WHERE norm_text LIKE ? "
-                        "ORDER BY updated_at DESC LIMIT ?",
-                        (like, limit),
-                    ).fetchall()
+                tokens = [t for t in _FTS_TOKEN_RE.findall(q_norm) if len(t) >= 2]
+                if not tokens:
+                    rows = self._search_memories_like_locked(q_norm, m_clean, safe_limit)
+                else:
+                    fts_query = " OR ".join(f'"{t}"*' for t in tokens[:8])
+                    try:
+                        if m_clean:
+                            rows = self._conn.execute(
+                                "SELECT m.* FROM family_memories m "
+                                "JOIN family_memories_fts f ON m.id = f.memory_id "
+                                "WHERE family_memories_fts MATCH ? AND m.member_tag IN (?, 'chung') "
+                                "ORDER BY bm25(family_memories_fts), m.updated_at DESC LIMIT ?",
+                                (fts_query, m_clean, safe_limit),
+                            ).fetchall()
+                        else:
+                            rows = self._conn.execute(
+                                "SELECT m.* FROM family_memories m "
+                                "JOIN family_memories_fts f ON m.id = f.memory_id "
+                                "WHERE family_memories_fts MATCH ? "
+                                "ORDER BY bm25(family_memories_fts), m.updated_at DESC LIMIT ?",
+                                (fts_query, safe_limit),
+                            ).fetchall()
+                    except sqlite3.OperationalError:
+                        rows = self._search_memories_like_locked(q_norm, m_clean, safe_limit)
             return [dict(r) for r in rows]
 
     def delete_memory(self, memory_id: str) -> bool:
@@ -327,16 +444,20 @@ class Database:
     def add_reminder(self, title: str, due_text: str = "", member_tag: str = "chung", repeat_rule: str = "") -> dict[str, Any]:
         rid = f"rem_{uuid.uuid4().hex[:10]}"
         now = utc_now_iso()
+        member = (member_tag or "chung").strip().lower()
         with self._lock:
+            count = self._conn.execute("SELECT COUNT(*) FROM family_reminders").fetchone()[0]
+            if count >= MAX_REMINDERS:
+                raise ValueError(f"Danh sách lời nhắc đã đạt giới hạn tối đa {MAX_REMINDERS} mục.")
             self._conn.execute(
                 "INSERT INTO family_reminders(id, member_tag, title, due_text, repeat_rule, done, created_at) "
                 "VALUES(?,?,?,?,?,0,?)",
-                (rid, (member_tag or "chung").strip().lower(), title.strip(), due_text.strip(), repeat_rule.strip(), now),
+                (rid, member, title.strip(), due_text.strip(), repeat_rule.strip(), now),
             )
             self._conn.commit()
         return {
             "id": rid,
-            "member_tag": (member_tag or "chung").strip().lower(),
+            "member_tag": member,
             "title": title.strip(),
             "due_text": due_text.strip(),
             "repeat_rule": repeat_rule.strip(),
@@ -358,11 +479,36 @@ class Database:
             rows = self._conn.execute(sql, params).fetchall()
             return [dict(r) | {"done": bool(r["done"])} for r in rows]
 
-    def set_reminder_done(self, reminder_id: str, done: bool = True) -> bool:
+    def set_reminder_done(
+        self,
+        reminder_id: str,
+        done: bool = True,
+        allowed_members: Sequence[str] | None = None,
+    ) -> bool:
         with self._lock:
-            cur = self._conn.execute("UPDATE family_reminders SET done=? WHERE id=?", (1 if done else 0, reminder_id))
+            if allowed_members is not None:
+                members = [str(m).strip().lower() for m in allowed_members if str(m).strip()]
+                if not members:
+                    return False
+                placeholders = ",".join("?" for _ in members)
+                cur = self._conn.execute(
+                    f"UPDATE family_reminders SET done=? WHERE id=? AND member_tag IN ({placeholders})",
+                    [1 if done else 0, reminder_id, *members],
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE family_reminders SET done=? WHERE id=?",
+                    (1 if done else 0, reminder_id),
+                )
             self._conn.commit()
             return cur.rowcount > 0
+
+    def complete_reminder(
+        self,
+        reminder_id: str,
+        allowed_members: tuple[str, ...] | None = None,
+    ) -> bool:
+        return self.set_reminder_done(reminder_id, done=True, allowed_members=allowed_members)
 
     def delete_reminder(self, reminder_id: str) -> bool:
         with self._lock:
@@ -374,13 +520,17 @@ class Database:
     def add_shopping_item(self, item: str, qty: str = "", added_by: str = "chung") -> dict[str, Any]:
         sid = f"shp_{uuid.uuid4().hex[:10]}"
         now = utc_now_iso()
+        member = (added_by or "chung").strip().lower()
         with self._lock:
+            count = self._conn.execute("SELECT COUNT(*) FROM shopping_items").fetchone()[0]
+            if count >= MAX_SHOPPING_ITEMS:
+                raise ValueError(f"Danh sách đi chợ đã đạt giới hạn tối đa {MAX_SHOPPING_ITEMS} mục.")
             self._conn.execute(
                 "INSERT INTO shopping_items(id, item, qty, done, added_by, created_at) VALUES(?,?,?,0,?,?)",
-                (sid, item.strip(), qty.strip(), (added_by or "chung").strip().lower(), now),
+                (sid, item.strip(), qty.strip(), member, now),
             )
             self._conn.commit()
-        return {"id": sid, "item": item.strip(), "qty": qty.strip(), "done": False, "added_by": added_by, "created_at": now}
+        return {"id": sid, "item": item.strip(), "qty": qty.strip(), "done": False, "added_by": member, "created_at": now}
 
     def list_shopping(self, include_done: bool = False) -> list[dict[str, Any]]:
         with self._lock:

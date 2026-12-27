@@ -20,8 +20,11 @@ from app.config import Settings
 from app.core.plugin_base import ToolContext
 from app.core.registry import PluginRegistry
 from app.db import Database, utc_now_iso
+from app.security import redact_secrets, validate_outbound_url
 
 logger = logging.getLogger("family_mcp.xiaozhi_wss")
+
+MAX_WSS_MESSAGE_BYTES = 262144  # 256 KB
 
 
 @dataclass
@@ -170,15 +173,30 @@ class XiaoZhiWssManager:
                 return
 
             wss_url = dev["wss_url"]
-            if not (wss_url.startswith("wss://") or wss_url.startswith("ws://")):
+            try:
+                validated_url = validate_outbound_url(
+                    wss_url,
+                    allowed_schemes=("wss", "ws"),
+                    require_tls_public=True,
+                    block_private=self.settings.block_private_upstreams,
+                )
+            except ValueError as exc:
+                err_text = redact_secrets(str(exc))[:180]
+                logger.warning("XiaoZhi WSS %s rejected by URL security policy: %s", device_id, err_text)
                 self._status[device_id] = ConnectionStatus(
-                    state="error", last_error="Link WSS phải bắt đầu bằng wss:// hoặc ws://", updated_at=utc_now_iso()
+                    state="error", last_error=err_text, updated_at=utc_now_iso()
                 )
                 return
 
             try:
                 self._status[device_id] = ConnectionStatus(state="connecting", updated_at=utc_now_iso())
-                async with websockets.connect(wss_url, ping_interval=25, ping_timeout=15, open_timeout=15) as ws:
+                async with websockets.connect(
+                    validated_url,
+                    ping_interval=25,
+                    ping_timeout=15,
+                    open_timeout=15,
+                    max_size=MAX_WSS_MESSAGE_BYTES,
+                ) as ws:
                     backoff = 2.0
                     self._status[device_id] = ConnectionStatus(state="online", last_error="", updated_at=utc_now_iso())
                     logger.info("Connected XiaoZhi MCP WSS for %s (%s)", dev["name"], device_id)
@@ -211,7 +229,7 @@ class XiaoZhiWssManager:
                 self._status[device_id] = ConnectionStatus(state="offline", updated_at=utc_now_iso())
                 raise
             except Exception as exc:
-                err_text = str(exc)[:180]
+                err_text = redact_secrets(str(exc))[:180]
                 logger.warning("XiaoZhi WSS %s disconnected: %s (retry in %.0fs)", device_id, err_text, backoff)
                 self._status[device_id] = ConnectionStatus(state="error", last_error=err_text, updated_at=utc_now_iso())
                 await asyncio.sleep(backoff)

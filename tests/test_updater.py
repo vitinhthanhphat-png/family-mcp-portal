@@ -130,8 +130,14 @@ def test_updater_check_verify_stage_and_reject_bad_hash_or_selftest(tmp_path: Pa
         "body": "Bản phát hành thử nghiệm",
         "html_url": "https://github.com/vitinhthanhphat-png/family-mcp-portal/releases/tag/v0.2.0",
         "assets": [
-            {"name": BUNDLE_ASSET_NAME, "browser_download_url": "https://example.test/bundle.tar.gz"},
-            {"name": SUMS_ASSET_NAME, "browser_download_url": "https://example.test/SHA256SUMS"},
+            {
+                "name": BUNDLE_ASSET_NAME,
+                "browser_download_url": "https://github.com/vitinhthanhphat-png/family-mcp-portal/releases/download/v0.2.0/family-mcp-portal-bundle.tar.gz",
+            },
+            {
+                "name": SUMS_ASSET_NAME,
+                "browser_download_url": "https://objects.githubusercontent.com/github-production-release-asset/12345/SHA256SUMS",
+            },
         ],
     }
 
@@ -246,7 +252,7 @@ def test_update_http_routes_and_repo_validation(tmp_path: Path):
         bad_set = client.post("/api/settings", json={"github_repo": "../bad/repo"})
         assert bad_set.status_code == 400
 
-        # Valid github_repo saved & reflected in /api/updates/status
-        good_set = client.post("/api/settings", json={"github_repo": "my-org/custom-family-mcp"})
-        assert good_set.status_code == 200
-        assert client.get("/api/updates/status").json()["github_repo"] == "my-org/custom-family-mcp"
+        # Changing github_repo via API is permanently locked to ENV (rejected with 400)
+        locked_set = client.post("/api/settings", json={"github_repo": "my-org/custom-family-mcp"})
+        assert locked_set.status_code == 400
+        assert client.get("/api/updates/status").json()["github_repo"] == "vitinhthanhphat-png/family-mcp-portal"

@@ -12,6 +12,8 @@ Pack 1 — Đời sống Việt Nam (vietnam_life):
 from __future__ import annotations
 
 import datetime as dt
+import json
+import math
 import re
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -23,6 +25,12 @@ from bs4 import BeautifulSoup
 from app.core.plugin_base import ToolContext, ToolDefinition, ToolPackInfo, ToolResult
 from app.core.registry import PluginRegistry
 from app.core.vietnamese import describe_vietnamese_date, lunar_to_solar, remove_diacritics
+from app.security import fetch_bounded_bytes
+
+MAX_API_HTTP_BYTES = 512 * 1024
+MAX_HTML_HTTP_BYTES = 1024 * 1024
+_FIAT_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_XML_DANGEROUS_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 PACK_INFO = ToolPackInfo(
     id="vietnam_life",
@@ -173,22 +181,33 @@ RSS_FEEDS: dict[str, tuple[str, str]] = {
 
 
 async def _handle_weather(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-    city = str(args.get("location") or "Hà Nội").strip()
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        geo = await client.get(
+    city = str(args.get("location") or "Hà Nội").strip()[:120]
+    if not city:
+        return ToolResult(text="Vui lòng nhập tên tỉnh hoặc thành phố cần xem thời tiết.", ok=False)
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        geo_status, geo_body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
             "https://geocoding-api.open-meteo.com/v1/search",
+            max_bytes=MAX_API_HTTP_BYTES,
             params={"name": city, "count": 1, "language": "vi", "format": "json"},
+            follow_redirects=False,
         )
-        geo.raise_for_status()
-        results = geo.json().get("results") or []
+        if geo_status != 200:
+            return ToolResult(text=f"Không thể tra cứu tọa độ thời tiết cho '{city}' (HTTP {geo_status}).", ok=False)
+        geo_json = json.loads(geo_body.decode("utf-8", errors="replace"))
+        results = geo_json.get("results") or [] if isinstance(geo_json, dict) else []
         if not results:
             return ToolResult(text=f"Không tìm thấy địa điểm '{city}'.", ok=False)
         place = results[0]
         lat, lon = place["latitude"], place["longitude"]
         resolved = f"{place.get('name', city)}" + (f", {place['country']}" if place.get("country") else "")
 
-        fc = await client.get(
+        fc_status, fc_body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
             "https://api.open-meteo.com/v1/forecast",
+            max_bytes=MAX_API_HTTP_BYTES,
             params={
                 "latitude": lat,
                 "longitude": lon,
@@ -197,9 +216,13 @@ async def _handle_weather(args: dict[str, Any], _ctx: ToolContext) -> ToolResult
                 "timezone": "Asia/Ho_Chi_Minh",
                 "forecast_days": 3,
             },
+            follow_redirects=False,
         )
-        fc.raise_for_status()
-        data = fc.json()
+        if fc_status != 200:
+            return ToolResult(text=f"Không thể lấy dự báo thời tiết cho '{resolved}' (HTTP {fc_status}).", ok=False)
+        data = json.loads(fc_body.decode("utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return ToolResult(text="Phản hồi dữ liệu thời tiết không hợp lệ.", ok=False)
 
     cur = data.get("current", {})
     daily = data.get("daily", {})
@@ -276,10 +299,24 @@ async def _handle_vn_news(args: dict[str, Any], _ctx: ToolContext) -> ToolResult
     topic_raw = remove_diacritics(str(args.get("topic") or "tin_moi")).replace(" ", "_")
     title_src, url = RSS_FEEDS.get(topic_raw, RSS_FEEDS["tin_moi"])
     limit = max(1, min(int(args.get("limit") or 5), 8))
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        r = await client.get(url, headers={"User-Agent": "FamilyMcpPortal/0.1"})
-        r.raise_for_status()
-    root = ET.fromstring(r.text)
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            url,
+            max_bytes=MAX_HTML_HTTP_BYTES,
+            headers={"User-Agent": "FamilyMcpPortal/0.1"},
+            follow_redirects=False,
+        )
+    if status_code != 200:
+        return ToolResult(text=f"Chưa lấy được bản tin lúc này (HTTP {status_code}).", ok=False)
+    xml_text = body.decode("utf-8", errors="replace")
+    if _XML_DANGEROUS_DECL_RE.search(xml_text):
+        return ToolResult(text="Nguồn tin RSS chứa khai báo XML không an toàn và đã bị từ chối.", ok=False)
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return ToolResult(text="Không thể đọc định dạng RSS tin tức lúc này.", ok=False)
     items: list[dict[str, str]] = []
     for item in root.findall(".//item")[:limit]:
         t = (item.findtext("title") or "").strip()
@@ -296,23 +333,25 @@ async def _handle_vn_news(args: dict[str, Any], _ctx: ToolContext) -> ToolResult
 
 
 async def _handle_web_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    query = str(args.get("query") or "").strip()
+    query = str(args.get("query") or "").strip()[:200]
     if not query:
         return ToolResult(text="Vui lòng nhập từ khóa cần tìm.", ok=False)
     max_results = max(1, min(int(args.get("max_results") or 4), 6))
-    params = {"q": query, "kl": "vn-vi"}
-    if ctx.kids_mode:
-        params["kp"] = "1"  # Strict SafeSearch for kids
     url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}&kl=vn-vi" + ("&kp=1" if ctx.kids_mode else "")
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        r = await client.get(
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
             url,
+            max_bytes=MAX_HTML_HTTP_BYTES,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
             },
+            follow_redirects=False,
         )
-        r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
+    if status_code != 200:
+        return ToolResult(text=f"Không thể tìm kiếm web lúc này (HTTP {status_code}).", ok=False)
+    soup = BeautifulSoup(body.decode("utf-8", errors="replace"), "html.parser")
     results: list[dict[str, str]] = []
     for node in soup.select(".result__body")[:max_results]:
         title_el = node.select_one(".result__a")
@@ -337,18 +376,36 @@ async def _handle_web_search(args: dict[str, Any], ctx: ToolContext) -> ToolResu
 
 async def _handle_vn_finance(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
     kind = remove_diacritics(str(args.get("kind") or "fx"))
-    amount = float(args.get("amount") or 1.0)
+    try:
+        amount = float(args.get("amount") or 1.0)
+    except (TypeError, ValueError):
+        return ToolResult(text="Số tiền cần quy đổi không hợp lệ.", ok=False)
+    if not math.isfinite(amount) or amount < 0:
+        return ToolResult(text="Số tiền cần quy đổi phải là số không âm hữu hạn.", ok=False)
     currency = str(args.get("currency") or "USD").strip().upper()
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        if "btc" in kind or "crypto" in kind or "bitcoin" in kind or currency in ("BTC", "ETH"):
+    is_crypto = "btc" in kind or "crypto" in kind or "bitcoin" in kind or currency in ("BTC", "ETH")
+    if not is_crypto and not _FIAT_CURRENCY_RE.fullmatch(currency):
+        return ToolResult(
+            text="Mã tiền tệ không hợp lệ (chỉ chấp nhận 3 chữ cái in hoa chuẩn ISO, VD: USD, EUR, JPY, KRW).",
+            ok=False,
+        )
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        if is_crypto:
             coin = "ethereum" if currency == "ETH" or "eth" in kind else "bitcoin"
-            r = await client.get(
+            status_code, body, _ = await fetch_bounded_bytes(
+                client,
+                "GET",
                 "https://api.coingecko.com/api/v3/simple/price",
+                max_bytes=MAX_API_HTTP_BYTES,
                 params={"ids": coin, "vs_currencies": "usd,vnd"},
+                follow_redirects=False,
             )
-            r.raise_for_status()
-            p = r.json().get(coin, {})
+            if status_code != 200:
+                return ToolResult(text=f"Không thể tra cứu giá {coin.capitalize()} lúc này (HTTP {status_code}).", ok=False)
+            payload = json.loads(body.decode("utf-8", errors="replace"))
+            p = payload.get(coin, {}) if isinstance(payload, dict) else {}
             usd = p.get("usd", 0)
             vnd = p.get("vnd", 0)
             return ToolResult(
@@ -357,10 +414,17 @@ async def _handle_vn_finance(args: dict[str, Any], _ctx: ToolContext) -> ToolRes
             )
 
         # Default: live FX rates anchored to VND via open.er-api.com (no key required)
-        r = await client.get(f"https://open.er-api.com/v6/latest/{currency}")
-        r.raise_for_status()
-        payload = r.json()
-        rates = payload.get("rates") or {}
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            f"https://open.er-api.com/v6/latest/{currency}",
+            max_bytes=MAX_API_HTTP_BYTES,
+            follow_redirects=False,
+        )
+        if status_code != 200:
+            return ToolResult(text=f"Không tìm thấy tỷ giá cho mã tiền tệ '{currency}'.", ok=False)
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+        rates = payload.get("rates") or {} if isinstance(payload, dict) else {}
         vnd_rate = rates.get("VND")
         if not vnd_rate:
             return ToolResult(text=f"Không tìm thấy tỷ giá cho mã tiền tệ '{currency}'.", ok=False)

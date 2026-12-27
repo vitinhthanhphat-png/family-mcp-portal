@@ -15,6 +15,7 @@ from typing import Any
 
 from app.core.plugin_base import ToolContext, ToolDefinition, ToolPackInfo, ToolResult
 from app.core.registry import PluginRegistry
+from app.security import validate_member_tag
 
 PACK_INFO = ToolPackInfo(
     id="family_hub",
@@ -23,6 +24,15 @@ PACK_INFO = ToolPackInfo(
     icon="🏠",
     badge="Pack 3",
 )
+
+MAX_TITLE_LEN = 160
+MAX_CONTENT_LEN = 1500
+MAX_DUE_TEXT_LEN = 120
+MAX_REPEAT_LEN = 40
+MAX_CATEGORY_LEN = 40
+MAX_ITEM_LEN = 120
+MAX_QTY_LEN = 40
+MAX_QUERY_LEN = 200
 
 VN_MEAL_IDEAS: dict[str, list[str]] = {
     "sang": [
@@ -54,14 +64,47 @@ VN_MEAL_IDEAS: dict[str, list[str]] = {
 }
 
 
+def _safe_active_member(ctx: ToolContext) -> str:
+    raw = (ctx.active_member or "chung").strip().lower()
+    try:
+        return validate_member_tag(raw)
+    except ValueError:
+        return "chung"
+
+
+def _resolve_write_member(raw_tag: Any, ctx: ToolContext) -> str:
+    if ctx.kids_mode:
+        return _safe_active_member(ctx)
+    raw = str(raw_tag or "").strip()
+    if not raw:
+        return _safe_active_member(ctx)
+    return validate_member_tag(raw)
+
+
+def _resolve_read_member(raw_tag: Any, ctx: ToolContext) -> str:
+    if ctx.kids_mode:
+        return _safe_active_member(ctx)
+    raw = str(raw_tag or "").strip()
+    if not raw:
+        return ""
+    return validate_member_tag(raw)
+
+
 async def _handle_memory_save(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     title = str(args.get("title") or "").strip()
     content = str(args.get("content") or "").strip()
-    member = str(args.get("member_tag") or ctx.active_member or "chung").strip().lower()
-    category = str(args.get("category") or "general").strip().lower()
+    category = str(args.get("category") or "general").strip().lower()[:MAX_CATEGORY_LEN] or "general"
     if not title or not content:
         return ToolResult(text="Cần cả tiêu đề (title) và nội dung (content) để lưu ghi nhớ.", ok=False)
-    saved = ctx.db.save_memory(member, title, content, category)
+    if len(title) > MAX_TITLE_LEN:
+        return ToolResult(text=f"Tiêu đề ghi nhớ quá dài (tối đa {MAX_TITLE_LEN} ký tự).", ok=False)
+    if len(content) > MAX_CONTENT_LEN:
+        return ToolResult(text=f"Nội dung ghi nhớ quá dài (tối đa {MAX_CONTENT_LEN} ký tự).", ok=False)
+    try:
+        member = _resolve_write_member(args.get("member_tag"), ctx)
+        saved = ctx.db.save_memory(member, title, content, category)
+    except ValueError as exc:
+        return ToolResult(text=str(exc), ok=False)
     return ToolResult(
         text=f"Đã lưu ghi nhớ cho [{saved['member_tag']}] — {saved['title']}: {saved['content']}",
         data=saved,
@@ -69,8 +112,11 @@ async def _handle_memory_save(args: dict[str, Any], ctx: ToolContext) -> ToolRes
 
 
 async def _handle_memory_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    query = str(args.get("query") or "").strip()
-    member = str(args.get("member_tag") or "").strip().lower()
+    query = str(args.get("query") or "").strip()[:MAX_QUERY_LEN]
+    try:
+        member = _resolve_read_member(args.get("member_tag"), ctx)
+    except ValueError as exc:
+        return ToolResult(text=str(exc), ok=False)
     items = ctx.db.search_memories(query=query, member_tag=member, limit=8)
     if not items:
         return ToolResult(
@@ -84,7 +130,12 @@ async def _handle_memory_search(args: dict[str, Any], ctx: ToolContext) -> ToolR
 
 
 async def _handle_memory_delete(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    mem_id = str(args.get("memory_id") or "").strip()
+    if ctx.kids_mode:
+        return ToolResult(
+            text="Công cụ này đang khóa trong Chế độ Trẻ em (Kids Mode). Nhờ ba mẹ mở nếu cần nhé!",
+            ok=False,
+        )
+    mem_id = str(args.get("memory_id") or "").strip()[:64]
     if not mem_id:
         return ToolResult(text="Vui lòng cung cấp memory_id cần xóa.", ok=False)
     ok = ctx.db.delete_memory(mem_id)
@@ -95,25 +146,43 @@ async def _handle_memory_delete(args: dict[str, Any], ctx: ToolContext) -> ToolR
 
 async def _handle_reminders(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     action = str(args.get("action") or "list").strip().lower()
-    member = str(args.get("member_tag") or ctx.active_member or "chung").strip().lower()
 
     if action == "add":
         title = str(args.get("title") or "").strip()
         due = str(args.get("due_text") or "").strip()
-        repeat = str(args.get("repeat_rule") or "").strip()
+        repeat = str(args.get("repeat_rule") or "").strip()[:MAX_REPEAT_LEN]
         if not title:
             return ToolResult(text="Vui lòng cho biết nội dung cần nhắc.", ok=False)
-        rem = ctx.db.add_reminder(title=title, due_text=due, member_tag=member, repeat_rule=repeat)
+        if len(title) > MAX_TITLE_LEN:
+            return ToolResult(text=f"Nội dung lời nhắc quá dài (tối đa {MAX_TITLE_LEN} ký tự).", ok=False)
+        if len(due) > MAX_DUE_TEXT_LEN:
+            return ToolResult(text=f"Thời gian lời nhắc quá dài (tối đa {MAX_DUE_TEXT_LEN} ký tự).", ok=False)
+        try:
+            member = _resolve_write_member(args.get("member_tag"), ctx)
+            rem = ctx.db.add_reminder(title=title, due_text=due, member_tag=member, repeat_rule=repeat)
+        except ValueError as exc:
+            return ToolResult(text=str(exc), ok=False)
         when = f" lúc {due}" if due else ""
         return ToolResult(text=f"Đã thêm lời nhắc cho [{rem['member_tag']}]: {rem['title']}{when}.", data=rem)
 
     if action == "done":
-        rid = str(args.get("reminder_id") or "").strip()
-        if not rid or not ctx.db.set_reminder_done(rid, True):
+        rid = str(args.get("reminder_id") or "").strip()[:64]
+        if not rid:
+            return ToolResult(text="Không tìm thấy lời nhắc cần đánh dấu hoàn thành.", ok=False)
+        if ctx.kids_mode:
+            active = _safe_active_member(ctx)
+            completed = ctx.db.complete_reminder(rid, allowed_members=(active, "chung"))
+        else:
+            completed = ctx.db.complete_reminder(rid)
+        if not completed:
             return ToolResult(text="Không tìm thấy lời nhắc cần đánh dấu hoàn thành.", ok=False)
         return ToolResult(text=f"Đã đánh dấu hoàn thành lời nhắc {rid}.", data={"done": rid})
 
-    items = ctx.db.list_reminders(include_done=False, member_tag=str(args.get("member_tag") or ""))
+    try:
+        list_member = _resolve_read_member(args.get("member_tag"), ctx)
+    except ValueError as exc:
+        return ToolResult(text=str(exc), ok=False)
+    items = ctx.db.list_reminders(include_done=False, member_tag=list_member)
     if not items:
         return ToolResult(text="Hiện không có lời nhắc nào đang chờ.", data={"items": []})
     lines = ["Danh sách lời nhắc của gia đình:"]
@@ -130,13 +199,22 @@ async def _handle_shopping_meal(args: dict[str, Any], ctx: ToolContext) -> ToolR
         qty = str(args.get("qty") or "").strip()
         if not item:
             return ToolResult(text="Vui lòng nhập tên món cần mua.", ok=False)
-        saved = ctx.db.add_shopping_item(item, qty, ctx.active_member)
+        if len(item) > MAX_ITEM_LEN:
+            return ToolResult(text=f"Tên món cần mua quá dài (tối đa {MAX_ITEM_LEN} ký tự).", ok=False)
+        if len(qty) > MAX_QTY_LEN:
+            return ToolResult(text=f"Số lượng món mua quá dài (tối đa {MAX_QTY_LEN} ký tự).", ok=False)
+        try:
+            saved = ctx.db.add_shopping_item(item, qty, _safe_active_member(ctx))
+        except ValueError as exc:
+            return ToolResult(text=str(exc), ok=False)
         return ToolResult(text=f"Đã thêm vào danh sách đi chợ: {saved['item']}" + (f" ({qty})" if qty else "") + ".", data=saved)
 
     if action == "done":
         target = str(args.get("item") or args.get("item_id") or "").strip()
         if not target:
             return ToolResult(text="Vui lòng nêu tên món đã mua xong.", ok=False)
+        if len(target) > MAX_ITEM_LEN:
+            return ToolResult(text=f"Tên món quá dài (tối đa {MAX_ITEM_LEN} ký tự).", ok=False)
         cnt = ctx.db.mark_shopping_done(target)
         return ToolResult(
             text=f"Đã gạch {cnt} món '{target}' khỏi danh sách cần mua." if cnt else f"Không tìm thấy '{target}' trong danh sách.",

@@ -11,6 +11,7 @@ import logging
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -24,6 +25,59 @@ FAST_CRASH_SECONDS = 10.0
 
 _child: subprocess.Popen[bytes] | None = None
 _shutdown = False
+
+
+def _resolve_host(raw_host: str | None) -> str:
+    candidate = (raw_host or "").strip()
+    if not candidate:
+        return "0.0.0.0"
+    if candidate.startswith("-") or any(ch.isspace() for ch in candidate):
+        log.warning("Invalid HOST value %r — falling back to default 0.0.0.0", raw_host)
+        return "0.0.0.0"
+    return candidate
+
+
+def _resolve_port(raw_port: str | None) -> str:
+    candidate = (raw_port or "").strip()
+    if candidate:
+        try:
+            port_num = int(candidate)
+            if 1 <= port_num <= 65535:
+                return str(port_num)
+        except ValueError:
+            pass
+        log.warning("Invalid PORT value %r — falling back to default 8090", raw_port)
+    return "8090"
+
+
+def _make_tree_writable(path: Path) -> None:
+    """Restore owner write/exec bits on copied bundles so cleanups succeed under non-root."""
+    if not path.exists():
+        return
+    try:
+        for current_root, _dirs, files in os.walk(path):
+            root_path = Path(current_root)
+            if not root_path.is_symlink():
+                try:
+                    root_path.chmod(root_path.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+                except OSError:
+                    pass
+            for name in files:
+                file_path = root_path / name
+                if not file_path.is_symlink():
+                    try:
+                        file_path.chmod(file_path.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def _safe_rmtree(path: Path) -> None:
+    if not path.exists():
+        return
+    _make_tree_writable(path)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def _handle_signal(signum: int, _frame: object) -> None:
@@ -44,7 +98,7 @@ def _promote_staged(releases_dir: Path, app_root: Path | None = None) -> bool:
 
     log.info("Promoting staged update into %s", current)
     if prev.exists():
-        shutil.rmtree(prev, ignore_errors=True)
+        _safe_rmtree(prev)
     if current.exists():
         current.rename(prev)
     elif app_root and (app_root / "app" / "__init__.py").is_file():
@@ -54,6 +108,7 @@ def _promote_staged(releases_dir: Path, app_root: Path | None = None) -> bool:
             prev / "app",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
+        _make_tree_writable(prev)
     staged.rename(current)
     return True
 
@@ -63,7 +118,7 @@ def _auto_rollback(releases_dir: Path) -> None:
     prev = releases_dir / "prev"
     log.error("Fast crash detected (<%.0fs) after update — triggering AUTO-ROLLBACK!", FAST_CRASH_SECONDS)
     if current.exists():
-        shutil.rmtree(current, ignore_errors=True)
+        _safe_rmtree(current)
     if (prev / "app" / "__init__.py").is_file():
         prev.rename(current)
         log.warning("Rolled back to previous bundle at %s", current)
@@ -79,7 +134,8 @@ def main() -> int:
     data_dir = Path(os.environ.get("DATA_DIR", "/data")).resolve()
     releases_dir = data_dir / "releases"
     releases_dir.mkdir(parents=True, exist_ok=True)
-    port = os.environ.get("PORT", "8090")
+    host = _resolve_host(os.environ.get("HOST", "0.0.0.0"))
+    port = _resolve_port(os.environ.get("PORT", "8090"))
     app_root = Path(__file__).resolve().parent
 
     just_promoted = False
@@ -101,7 +157,7 @@ def main() -> int:
             env["PYTHONPATH"] = str(app_root)
             log.info("Starting uvicorn from container image: %s", app_root)
 
-        cmd = [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", port]
+        cmd = [sys.executable, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port]
         started = time.monotonic()
         _child = subprocess.Popen(cmd, env=env, cwd=str(child_cwd))
         rc = _child.wait()

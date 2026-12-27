@@ -12,6 +12,7 @@ LABEL org.opencontainers.image.title="Family MCP Portal" \
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    HOST=0.0.0.0 \
     PORT=8090 \
     DATA_DIR=/data \
     GITHUB_REPO=vitinhthanhphat-png/family-mcp-portal \
@@ -33,7 +34,11 @@ RUN APP_VERSION="${APP_VERSION}" python -c 'import os; from pathlib import Path;
     && python -m app.selftest \
     && useradd -m -u 10001 appuser \
     && mkdir -p /data \
-    && chown -R appuser:appuser /app /data
+    && chown -R root:root /app \
+    && chmod -R a+rX /app \
+    && chmod -R a-w /app \
+    && chown -R appuser:appuser /data \
+    && chmod 0700 /data
 
 USER appuser
 

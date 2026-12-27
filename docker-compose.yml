@@ -6,9 +6,15 @@ services:
     # image: ghcr.io/vitinhthanhphat-png/family-mcp-portal:latest
     restart: unless-stopped
     ports:
-      - "${PORT:-8090}:8090"
+      - "${BIND_HOST:-0.0.0.0}:${PORT:-8090}:8090"
     volumes:
       - ./data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
     environment:
       - TZ=${TZ:-Asia/Ho_Chi_Minh}
       - PORT=8090
@@ -19,6 +25,10 @@ services:
       - API_TOKEN=${API_TOKEN:-}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
       - MUSIC_SERVER_URL=${MUSIC_SERVER_URL:-}
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-0}
+      - BLOCK_PRIVATE_UPSTREAMS=${BLOCK_PRIVATE_UPSTREAMS:-0}
+      - ALLOW_QUERY_TOKEN=${ALLOW_QUERY_TOKEN:-0}
+      - ENABLE_DOCS=${ENABLE_DOCS:-0}
     logging:
       driver: "json-file"
       options:
@@ -29,13 +39,15 @@ services:
   # Start both together with:
   #   docker compose --profile music up -d
   # Then set MUSIC_SERVER_URL=http://music-server:8765 in .env or in Portal Settings UI.
+  # By default port 8765 binds to 127.0.0.1 (Portal connects over Docker internal DNS);
+  # set MUSIC_BIND_HOST=0.0.0.0 in .env if R1 speakers on your LAN also connect directly to host port 8765.
   music-server:
     profiles: ["music"]
     container_name: techsharevn-music-server
     image: ghcr.io/vitinhthanhphat-png/techsharevn-music-server-for-ai:latest
     restart: unless-stopped
     ports:
-      - "8765:8765"
+      - "${MUSIC_BIND_HOST:-127.0.0.1}:8765:8765"
     volumes:
       - ./data/music-server:/data
       - ./music:/data/music

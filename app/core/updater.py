@@ -21,20 +21,40 @@ import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from app import __version__
 from app.config import Settings
 from app.db import Database, utc_now_iso
+from app.security import redact_secrets
 
 logger = logging.getLogger("family_mcp.updater")
 
 RESTART_EXIT_CODE = 42
 BUNDLE_ASSET_NAME = "family-mcp-portal-bundle.tar.gz"
 SUMS_ASSET_NAME = "SHA256SUMS"
-MAX_SUMS_BYTES = 1 * 1024 * 1024      # 1 MB
-MAX_BUNDLE_BYTES = 50 * 1024 * 1024   # 50 MB
+MAX_SUMS_BYTES = 1 * 1024 * 1024           # 1 MB
+MAX_BUNDLE_BYTES = 50 * 1024 * 1024        # 50 MB
+MAX_RELEASE_META_BYTES = 2 * 1024 * 1024   # 2 MB
+MAX_REDIRECTS = 5
+
+MAX_TAR_FILES = 500
+MAX_SINGLE_FILE_BYTES = 20 * 1024 * 1024   # 20 MB
+MAX_EXTRACTED_BYTES = 100 * 1024 * 1024    # 100 MB
+
+ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+AUTH_TOKEN_HOSTS = frozenset({"api.github.com", "github.com"})
+_SAFE_SELFTEST_ENV_KEYS = ("PATH", "TZ", "SYSTEMROOT", "LANG", "LC_ALL", "TMP", "TEMP")
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
@@ -44,6 +64,22 @@ def valid_github_repo(repo: str) -> bool:
     if not s or ".." in s:
         return False
     return bool(_REPO_RE.match(s))
+
+
+def validate_github_download_url(url: str) -> str:
+    """Enforce HTTPS and strict GitHub host allowlist on release download URLs."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("URL tải gói cập nhật bị rỗng.")
+    parsed = urlparse(cleaned)
+    if (parsed.scheme or "").lower() != "https":
+        raise ValueError("Chỉ cho phép tải gói cập nhật qua HTTPS.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL tải gói cập nhật không được chứa thông tin xác thực.")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if host not in ALLOWED_DOWNLOAD_HOSTS:
+        raise ValueError(f"Host tải gói cập nhật không thuộc danh sách GitHub cho phép: '{host}'.")
+    return cleaned
 
 
 def _parse_semver_tuple(ver: str) -> tuple[int, ...]:
@@ -86,16 +122,65 @@ def parse_sha256sums(content: str, target_filename: str) -> str:
 
 
 def safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
-    """Safely extract .tar.gz preventing path traversal (zip-slip) and symlink escapes."""
+    """
+    Safely extract .tar.gz preventing path traversal, symlinks/hardlinks/devices,
+    excessive file counts, and decompression bombs by counting actual extracted bytes.
+    """
     dest_resolved = dest_dir.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    file_count = 0
+    total_extracted = 0
+
     with tarfile.open(archive_path, "r:gz") as tf:
         for member in tf.getmembers():
-            if member.issym() or member.islnk() or member.isdev():
+            if not (member.isreg() or member.isdir()):
                 raise ValueError(f"Từ chối entry không an toàn trong gói cập nhật: {member.name}")
-            target = (dest_resolved / member.name).resolve()
+
+            raw_name = member.name or ""
+            if not raw_name or raw_name.startswith(("/", "\\")):
+                raise ValueError(f"Phát hiện đường dẫn tuyệt đối trong gói cập nhật: {raw_name}")
+            norm_parts = Path(raw_name.replace("\\", "/")).parts
+            if any(part == ".." for part in norm_parts):
+                raise ValueError(f"Phát hiện path traversal trong gói cập nhật: {raw_name}")
+            if Path(raw_name).is_absolute():
+                raise ValueError(f"Phát hiện đường dẫn tuyệt đối trong gói cập nhật: {raw_name}")
+
+            target = (dest_resolved / raw_name).resolve()
             if dest_resolved != target and dest_resolved not in target.parents:
-                raise ValueError(f"Phát hiện path traversal trong gói cập nhật: {member.name}")
-        tf.extractall(dest_resolved, filter="data")
+                raise ValueError(f"Phát hiện path traversal trong gói cập nhật: {raw_name}")
+
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+
+            file_count += 1
+            if file_count > MAX_TAR_FILES:
+                raise ValueError(f"Gói cập nhật vượt quá giới hạn số tệp cho phép ({MAX_TAR_FILES}).")
+            if member.size < 0 or member.size > MAX_SINGLE_FILE_BYTES:
+                raise ValueError(f"Tệp '{raw_name}' vượt quá giới hạn kích thước đơn tệp ({MAX_SINGLE_FILE_BYTES} bytes).")
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            parent_resolved = target.parent.resolve()
+            if dest_resolved != parent_resolved and dest_resolved not in parent_resolved.parents:
+                raise ValueError(f"Phát hiện path traversal trong gói cập nhật: {raw_name}")
+
+            src = tf.extractfile(member)
+            if src is None:
+                raise ValueError(f"Không đọc được tệp trong gói cập nhật: {raw_name}")
+
+            single_written = 0
+            with src, target.open("wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    single_written += len(chunk)
+                    total_extracted += len(chunk)
+                    if single_written > MAX_SINGLE_FILE_BYTES:
+                        raise ValueError(f"Tệp '{raw_name}' vượt quá giới hạn giải nén đơn tệp.")
+                    if total_extracted > MAX_EXTRACTED_BYTES:
+                        raise ValueError("Gói cập nhật vượt quá tổng dung lượng giải nén cho phép (bomb protection).")
+                    dst.write(chunk)
 
 
 @dataclass
@@ -144,8 +229,8 @@ class AppUpdater:
         return self.releases_dir / "prev"
 
     def github_repo(self) -> str:
-        override = self.db.get_setting("github_repo", "").strip()
-        return override or self.settings.github_repo
+        # Locked to ENV setting only to prevent supply-chain repo hijack via DB/API
+        return self.settings.github_repo
 
     def is_supervised(self) -> bool:
         return os.environ.get("FMP_SUPERVISED", "").strip() == "1"
@@ -170,25 +255,44 @@ class AppUpdater:
             )
             return asdict(st)
 
-    def _github_headers(self) -> dict[str, str]:
-        hdrs = {
-            "User-Agent": f"FamilyMcpPortal/{__version__}",
-            "Accept": "application/vnd.github+json",
-        }
-        if self.settings.github_token:
+    def _github_headers(self, url: str = "https://api.github.com/", accept: str | None = "application/vnd.github+json") -> dict[str, str]:
+        hdrs: dict[str, str] = {"User-Agent": f"FamilyMcpPortal/{__version__}"}
+        if accept:
+            hdrs["Accept"] = accept
+        host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
+        if self.settings.github_token and host in AUTH_TOKEN_HOSTS:
             hdrs["Authorization"] = f"Bearer {self.settings.github_token}"
         return hdrs
 
     async def _fetch_latest_release(self, repo: str) -> dict[str, Any]:
         if not valid_github_repo(repo):
             raise ValueError(f"GITHUB_REPO không hợp lệ: '{repo}'")
-        url = f"https://api.github.com/repos/{repo}/releases/latest"
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            r = await client.get(url, headers=self._github_headers())
-            if r.status_code == 404:
-                raise RuntimeError(f"Chưa có bản phát hành (Release) nào trên {repo}.")
-            r.raise_for_status()
-            return r.json()
+        url = validate_github_download_url(f"https://api.github.com/repos/{repo}/releases/latest")
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+            current_url = url
+            for _ in range(MAX_REDIRECTS + 1):
+                async with client.stream("GET", current_url, headers=self._github_headers(current_url)) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location", "").strip()
+                        if not loc:
+                            raise ValueError("Redirect không hợp lệ khi tra cứu GitHub Release.")
+                        current_url = validate_github_download_url(urljoin(current_url, loc))
+                        continue
+                    if resp.status_code == 404:
+                        raise RuntimeError(f"Chưa có bản phát hành (Release) nào trên {repo}.")
+                    resp.raise_for_status()
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes(16384):
+                        if len(buf) + len(chunk) > MAX_RELEASE_META_BYTES:
+                            raise ValueError("Phản hồi GitHub API vượt quá giới hạn kích thước.")
+                        buf.extend(chunk)
+                    import json
+
+                    data = json.loads(buf.decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("Phản hồi GitHub Release không hợp lệ.")
+                    return data
+            raise ValueError("Quá nhiều lần chuyển hướng khi tra cứu GitHub Release.")
 
     async def check_updates(self) -> dict[str, Any]:
         repo = self.github_repo()
@@ -203,27 +307,46 @@ class AppUpdater:
         except Exception as exc:
             with self._lock:
                 self._last_check = utc_now_iso()
-            logger.warning("Update check failed for %s: %s", repo, exc)
-            return {"ok": False, "error": str(exc), **self.status()}
+            safe_err = redact_secrets(str(exc))
+            logger.warning("Update check failed for %s: %s", repo, safe_err)
+            return {"ok": False, "error": safe_err, **self.status()}
 
     async def _download_checked(self, url: str, dest: Path, max_bytes: int) -> str:
-        if not url.lower().startswith("https://"):
-            raise ValueError("Chỉ cho phép tải gói cập nhật qua HTTPS.")
-        h = hashlib.sha256()
-        total = 0
-        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
-            async with client.stream("GET", url, headers=self._github_headers()) as resp:
-                resp.raise_for_status()
-                with dest.open("wb") as fp:
-                    async for chunk in resp.aiter_bytes(65536):
-                        total += len(chunk)
-                        if total > max_bytes:
-                            raise ValueError("Tệp tải về vượt quá giới hạn kích thước cho phép.")
-                        h.update(chunk)
-                        fp.write(chunk)
-        if total == 0:
-            raise ValueError("Tệp tải về bị rỗng.")
-        return h.hexdigest()
+        current_url = validate_github_download_url(url)
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=False) as client:
+            for _ in range(MAX_REDIRECTS + 1):
+                hdrs = self._github_headers(current_url, accept=None)
+                async with client.stream("GET", current_url, headers=hdrs) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location", "").strip()
+                        if not loc:
+                            raise ValueError("Redirect không hợp lệ khi tải gói cập nhật.")
+                        current_url = validate_github_download_url(urljoin(current_url, loc))
+                        continue
+                    resp.raise_for_status()
+                    h = hashlib.sha256()
+                    total = 0
+                    with dest.open("wb") as fp:
+                        async for chunk in resp.aiter_bytes(65536):
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise ValueError("Tệp tải về vượt quá giới hạn kích thước cho phép.")
+                            h.update(chunk)
+                            fp.write(chunk)
+                    if total == 0:
+                        raise ValueError("Tệp tải về bị rỗng.")
+                    return h.hexdigest()
+        raise ValueError("Quá nhiều lần chuyển hướng khi tải gói cập nhật.")
+
+    def _build_selftest_env(self, extract_dir: Path) -> dict[str, str]:
+        env: dict[str, str] = {}
+        for key in _SAFE_SELFTEST_ENV_KEYS:
+            val = os.environ.get(key)
+            if val is not None:
+                env[key] = val
+        env["PYTHONPATH"] = str(extract_dir)
+        env["PYTHONNOUSERSITE"] = "1"
+        return env
 
     async def apply_update(self) -> dict[str, Any]:
         with self._lock:
@@ -236,8 +359,15 @@ class AppUpdater:
             repo = self.github_repo()
             rel = await self._fetch_latest_release(repo)
             tag = str(rel.get("tag_name") or "").strip()
-            assets = rel.get("assets") or []
+            if not tag or compare_semver(tag, __version__) <= 0:
+                return {
+                    "ok": False,
+                    "target_version": tag,
+                    "restarting": False,
+                    "error": "Phiên bản mới nhất không cao hơn phiên bản hiện tại.",
+                }
 
+            assets = rel.get("assets") or []
             bundle_url = ""
             sums_url = ""
             for a in assets:
@@ -255,6 +385,9 @@ class AppUpdater:
                     "restarting": False,
                     "error": f"Release {tag} thiếu asset '{BUNDLE_ASSET_NAME}' hoặc '{SUMS_ASSET_NAME}'.",
                 }
+
+            sums_url = validate_github_download_url(sums_url)
+            bundle_url = validate_github_download_url(bundle_url)
 
             self.releases_dir.mkdir(parents=True, exist_ok=True)
             tmp_root = Path(tempfile.mkdtemp(prefix=".tmp-update-", dir=str(self.releases_dir)))
@@ -284,10 +417,8 @@ class AppUpdater:
                     "error": "Gói cập nhật không hợp lệ (thiếu app/__init__.py).",
                 }
 
-            # Run self-test inside isolated subprocess with cwd & PYTHONPATH at extracted bundle
-            # (cwd MUST be extract_dir so Python does not load old /app via sys.path[0])
-            env = os.environ.copy()
-            env["PYTHONPATH"] = str(extract_dir)
+            # Run self-test inside isolated subprocess with minimal allowlisted env (no secrets!)
+            env = self._build_selftest_env(extract_dir)
             proc = await asyncio.to_thread(
                 subprocess.run,
                 [sys.executable, "-m", "app.selftest"],
@@ -298,7 +429,7 @@ class AppUpdater:
                 timeout=20,
             )
             if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300]
+                detail = redact_secrets((proc.stderr or proc.stdout or f"exit {proc.returncode}").strip())[:300]
                 return {
                     "ok": False,
                     "target_version": tag,
@@ -317,8 +448,9 @@ class AppUpdater:
             restarting = self._schedule_restart()
             return {"ok": True, "target_version": tag, "restarting": restarting, "error": ""}
         except Exception as exc:
-            logger.error("App update failed: %s", exc)
-            return {"ok": False, "target_version": "", "restarting": False, "error": str(exc)}
+            safe_err = redact_secrets(str(exc))
+            logger.error("App update failed: %s", safe_err)
+            return {"ok": False, "target_version": "", "restarting": False, "error": safe_err}
         finally:
             if tmp_root and tmp_root.exists():
                 shutil.rmtree(tmp_root, ignore_errors=True)
@@ -339,7 +471,7 @@ class AppUpdater:
             restarting = self._schedule_restart()
             return {"ok": True, "restarting": restarting, "error": ""}
         except Exception as exc:
-            return {"ok": False, "restarting": False, "error": str(exc)}
+            return {"ok": False, "restarting": False, "error": redact_secrets(str(exc))}
 
     def _schedule_restart(self) -> bool:
         if not self.on_restart:

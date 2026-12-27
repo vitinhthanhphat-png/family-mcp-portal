@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Pack 2 — Học tập & Tri thức (study_stem):
-  7. math_solver     : Giải Toán chính xác bằng SymPy trên server (không eval, không bịa số)
+  7. math_solver     : Giải Toán chính xác bằng SymPy trong sandbox cô lập (AST allowlist thuần ASCII)
   8. science_calc    : Tính khối lượng mol Hóa học (đủ bảng tuần hoàn) & công thức Vật lý cơ bản
   9. wiki_vi         : Tra cứu Bách khoa Wikipedia tiếng Việt (REST API chính thức)
  10. language_helper : Trợ lý học Ngoại ngữ đa ngôn ngữ (1 công cụ gọn thay cho 13 tool lẻ)
@@ -9,21 +9,24 @@ Pack 2 — Học tập & Tri thức (study_stem):
 
 from __future__ import annotations
 
+import asyncio
+import json
+import math
 import re
 from typing import Any
 from urllib.parse import quote
 
 import httpx
-import sympy as sp
-from sympy.parsing.sympy_parser import (
-    convert_xor,
-    implicit_multiplication_application,
-    parse_expr,
-    standard_transformations,
-)
 
+from app.core.math_sandbox import (
+    ALLOWED_TASKS,
+    ALLOWED_VARS,
+    safe_parse_expr,
+    solve_math_isolated,
+)
 from app.core.plugin_base import ToolContext, ToolDefinition, ToolPackInfo, ToolResult
 from app.core.registry import PluginRegistry
+from app.security import fetch_bounded_bytes
 
 PACK_INFO = ToolPackInfo(
     id="study_stem",
@@ -33,27 +36,11 @@ PACK_INFO = ToolPackInfo(
     badge="Pack 2",
 )
 
-_SAFE_SYMPY_LOCALS: dict[str, Any] = {
-    "x": sp.Symbol("x"),
-    "y": sp.Symbol("y"),
-    "z": sp.Symbol("z"),
-    "t": sp.Symbol("t"),
-    "n": sp.Symbol("n"),
-    "pi": sp.pi,
-    "e": sp.E,
-    "sqrt": sp.sqrt,
-    "sin": sp.sin,
-    "cos": sp.cos,
-    "tan": sp.tan,
-    "log": sp.log,
-    "ln": sp.log,
-    "exp": sp.exp,
-    "abs": sp.Abs,
-    "Abs": sp.Abs,
-    "factorial": sp.factorial,
-}
-
-_TRANSFORMS = standard_transformations + (implicit_multiplication_application, convert_xor)
+MAX_CHEM_FORMULA_LEN = 80
+MAX_CHEM_MULTIPLIER = 1000
+MAX_CHEM_TOTAL_ATOMS = 100_000
+MAX_CHEM_NESTING = 8
+MAX_WIKI_HTTP_BYTES = 512 * 1024
 
 ATOMIC_MASS: dict[str, float] = {
     "H": 1.008, "He": 4.0026, "Li": 6.94, "Be": 9.0122, "B": 10.81, "C": 12.011,
@@ -65,86 +52,51 @@ ATOMIC_MASS: dict[str, float] = {
 }
 
 
-_SAFE_SYMPY_GLOBALS: dict[str, Any] = {
-    "__builtins__": {},
-    "Symbol": sp.Symbol,
-    "Integer": sp.Integer,
-    "Float": sp.Float,
-    "Rational": sp.Rational,
-}
-
-
-def _safe_parse(expr_str: str) -> sp.Expr:
-    cleaned = expr_str.strip()
-    if len(cleaned) > 160 or re.search(r"(__|import|lambda|exec|eval|open|os\.|sys\.)", cleaned, re.I):
-        raise ValueError("Biểu thức không hợp lệ hoặc quá dài.")
-    return parse_expr(
-        cleaned,
-        local_dict=_SAFE_SYMPY_LOCALS,
-        global_dict=_SAFE_SYMPY_GLOBALS,
-        transformations=_TRANSFORMS,
-    )
+def _safe_parse(expr_str: str) -> Any:
+    """Backward-compatible wrapper around the hardened AST-allowlisted math parser."""
+    return safe_parse_expr(expr_str)
 
 
 async def _handle_math_solver(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
     expr_raw = str(args.get("expression") or "").strip()
     op = str(args.get("operation") or "auto").strip().lower()
     var_name = str(args.get("variable") or "x").strip()
-    var = _SAFE_SYMPY_LOCALS.get(var_name, sp.Symbol("x"))
 
     if not expr_raw:
         return ToolResult(text="Vui lòng nhập biểu thức hoặc phương trình toán học.", ok=False)
+    if op not in ALLOWED_TASKS:
+        return ToolResult(text=f"Phép toán '{op[:24]}' không được hỗ trợ.", ok=False)
+    if var_name not in ALLOWED_VARS:
+        return ToolResult(text="Biến số chỉ hỗ trợ: x, y, z, t, n.", ok=False)
 
     try:
-        if "=" in expr_raw and op in ("auto", "solve"):
-            lhs_s, rhs_s = expr_raw.split("=", 1)
-            eq = sp.Eq(_safe_parse(lhs_s), _safe_parse(rhs_s))
-            sols = sp.solve(eq, var)
-            sol_str = ", ".join(str(s) for s in sols) if sols else "Vô nghiệm"
-            return ToolResult(
-                text=f"Giải phương trình {expr_raw} theo {var}: nghiệm là {sol_str}.",
-                data={"solutions": [str(s) for s in sols]},
-            )
-
-        expr = _safe_parse(expr_raw)
-        if op == "diff":
-            res = sp.diff(expr, var)
-            return ToolResult(text=f"Đạo hàm của {expr_raw} theo {var} là: {res}", data={"result": str(res)})
-        if op == "integrate":
-            res = sp.integrate(expr, var)
-            return ToolResult(text=f"Nguyên hàm của {expr_raw} theo {var} là: {res} + C", data={"result": str(res)})
-        if op == "factor":
-            res = sp.factor(expr)
-            return ToolResult(text=f"Phân tích nhân tử {expr_raw}: {res}", data={"result": str(res)})
-        if op == "solve":
-            sols = sp.solve(expr, var)
-            return ToolResult(
-                text=f"Nghiệm của {expr_raw} = 0 là: {', '.join(str(s) for s in sols) if sols else 'Vô nghiệm'}.",
-                data={"solutions": [str(s) for s in sols]},
-            )
-
-        simplified = sp.simplify(expr)
-        num_val = simplified.evalf(8) if simplified.is_number else None
-        if num_val is not None and str(simplified) != str(num_val):
-            return ToolResult(
-                text=f"Kết quả {expr_raw} = {simplified} (xấp xỉ {float(num_val):g}).",
-                data={"exact": str(simplified), "numeric": float(num_val)},
-            )
-        return ToolResult(text=f"Kết quả {expr_raw} = {simplified}.", data={"exact": str(simplified)})
-    except Exception as exc:
-        return ToolResult(text=f"Không thể tính biểu thức '{expr_raw}': {exc}", ok=False)
+        res = await asyncio.to_thread(solve_math_isolated, expr_raw, op, var_name, 4.0)
+        return ToolResult(
+            text=str(res.get("text") or ""),
+            ok=bool(res.get("ok", True)),
+            data=res.get("data") if isinstance(res.get("data"), dict) else {},
+        )
+    except (ValueError, TimeoutError) as exc:
+        return ToolResult(text=f"Không thể tính biểu thức '{expr_raw[:80]}': {exc}", ok=False)
 
 
 def _parse_formula_counts(formula: str) -> dict[str, int]:
     """Parse chemical formulas including nested parentheses like Ca(OH)2, Al2(SO4)3."""
-    tokens = re.findall(r"([A-Z][a-z]?|\(|\)|\d+)", formula.strip())
-    if "".join(tokens) != formula.strip():
-        raise ValueError(f"Công thức hóa học '{formula}' chứa ký tự không hợp lệ.")
+    cleaned = formula.strip()
+    if not cleaned:
+        raise ValueError("Công thức hóa học không được để trống.")
+    if len(cleaned) > MAX_CHEM_FORMULA_LEN:
+        raise ValueError(f"Công thức hóa học quá dài (tối đa {MAX_CHEM_FORMULA_LEN} ký tự).")
+    tokens = re.findall(r"([A-Z][a-z]?|\(|\)|\d+)", cleaned)
+    if "".join(tokens) != cleaned:
+        raise ValueError(f"Công thức hóa học '{cleaned}' chứa ký tự không hợp lệ.")
     stack: list[dict[str, int]] = [{}]
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok == "(":
+            if len(stack) >= MAX_CHEM_NESTING:
+                raise ValueError(f"Công thức hóa học lồng ngoặc quá sâu (tối đa {MAX_CHEM_NESTING} cấp).")
             stack.append({})
             i += 1
         elif tok == ")":
@@ -154,9 +106,14 @@ def _parse_formula_counts(formula: str) -> dict[str, int]:
             mult = 1
             if i + 1 < len(tokens) and tokens[i + 1].isdigit():
                 mult = int(tokens[i + 1])
+                if mult < 1 or mult > MAX_CHEM_MULTIPLIER:
+                    raise ValueError(f"Hệ số nguyên tử phải nằm trong khoảng 1–{MAX_CHEM_MULTIPLIER}.")
                 i += 1
             for el, cnt in group.items():
-                stack[-1][el] = stack[-1].get(el, 0) + cnt * mult
+                new_total = stack[-1].get(el, 0) + cnt * mult
+                if new_total > MAX_CHEM_TOTAL_ATOMS:
+                    raise ValueError("Số lượng nguyên tử trong công thức vượt quá giới hạn an toàn.")
+                stack[-1][el] = new_total
             i += 1
         elif re.match(r"^[A-Z][a-z]?$", tok):
             if tok not in ATOMIC_MASS:
@@ -164,8 +121,13 @@ def _parse_formula_counts(formula: str) -> dict[str, int]:
             mult = 1
             if i + 1 < len(tokens) and tokens[i + 1].isdigit():
                 mult = int(tokens[i + 1])
+                if mult < 1 or mult > MAX_CHEM_MULTIPLIER:
+                    raise ValueError(f"Hệ số nguyên tử phải nằm trong khoảng 1–{MAX_CHEM_MULTIPLIER}.")
                 i += 1
-            stack[-1][tok] = stack[-1].get(tok, 0) + mult
+            new_total = stack[-1].get(tok, 0) + mult
+            if new_total > MAX_CHEM_TOTAL_ATOMS:
+                raise ValueError("Số lượng nguyên tử trong công thức vượt quá giới hạn an toàn.")
+            stack[-1][tok] = new_total
             i += 1
         else:
             raise ValueError(f"Token không mong đợi: {tok}")
@@ -181,7 +143,10 @@ async def _handle_science_calc(args: dict[str, Any], _ctx: ToolContext) -> ToolR
         formula = str(args.get("formula") or "").strip()
         if not formula:
             return ToolResult(text="Vui lòng nhập công thức hóa học (VD: H2SO4, Ca(OH)2, Fe2O3).", ok=False)
-        counts = _parse_formula_counts(formula)
+        try:
+            counts = _parse_formula_counts(formula)
+        except ValueError as exc:
+            return ToolResult(text=str(exc), ok=False)
         mass = sum(ATOMIC_MASS[el] * cnt for el, cnt in counts.items())
         parts = ", ".join(f"{el}×{cnt}" for el, cnt in counts.items())
         return ToolResult(
@@ -191,8 +156,13 @@ async def _handle_science_calc(args: dict[str, Any], _ctx: ToolContext) -> ToolR
 
     if subject in ("physics", "vat_ly"):
         kind = str(args.get("kind") or "speed").strip().lower()
-        v1 = float(args.get("value1") or 0)
-        v2 = float(args.get("value2") or 0)
+        try:
+            v1 = float(args.get("value1") or 0)
+            v2 = float(args.get("value2") or 0)
+        except (TypeError, ValueError):
+            return ToolResult(text="Tham số vật lý không hợp lệ.", ok=False)
+        if not (math.isfinite(v1) and math.isfinite(v2)):
+            return ToolResult(text="Tham số vật lý phải là số hữu hạn.", ok=False)
         if kind == "speed" and v2 > 0:
             v = v1 / v2
             return ToolResult(text=f"Vận tốc v = s / t = {v1:g} / {v2:g} = {v:.3g} (đơn vị quãng đường/thời gian).", data={"v": v})
@@ -212,31 +182,44 @@ async def _handle_science_calc(args: dict[str, Any], _ctx: ToolContext) -> ToolR
 
 
 async def _handle_wiki_vi(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-    topic = str(args.get("topic") or "").strip()
+    topic = str(args.get("topic") or "").strip()[:160]
     if not topic:
         return ToolResult(text="Vui lòng nhập chủ đề cần tra cứu trên Wikipedia tiếng Việt.", ok=False)
     headers = {"User-Agent": "FamilyMcpPortal/0.1 (Educational Family Assistant)"}
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        sr = await client.get(
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        sr_status, sr_body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
             "https://vi.wikipedia.org/w/api.php",
+            max_bytes=MAX_WIKI_HTTP_BYTES,
             params={"action": "opensearch", "search": topic, "limit": 3, "namespace": 0, "format": "json"},
             headers=headers,
+            follow_redirects=False,
         )
-        sr.raise_for_status()
-        titles = sr.json()[1] if isinstance(sr.json(), list) and len(sr.json()) > 1 else []
-        target = titles[0] if titles else topic
+        if sr_status != 200:
+            return ToolResult(text=f"Không thể tìm kiếm trên Wikipedia tiếng Việt (HTTP {sr_status}).", ok=False)
+        sr_json = json.loads(sr_body.decode("utf-8", errors="replace"))
+        titles = sr_json[1] if isinstance(sr_json, list) and len(sr_json) > 1 and isinstance(sr_json[1], list) else []
+        target = str(titles[0]) if titles else topic
 
-        res = await client.get(
-            f"https://vi.wikipedia.org/api/rest_v1/page/summary/{quote(target.replace(' ', '_'))}",
+        encoded_target = quote(target.replace(" ", "_"), safe="")
+        res_status, res_body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            f"https://vi.wikipedia.org/api/rest_v1/page/summary/{encoded_target}",
+            max_bytes=MAX_WIKI_HTTP_BYTES,
             headers=headers,
+            follow_redirects=False,
         )
-        if res.status_code != 200:
+        if res_status != 200:
             return ToolResult(text=f"Chưa tìm thấy bài viết Wikipedia tiếng Việt cho '{topic}'.", ok=False)
-        info = res.json()
+        info = json.loads(res_body.decode("utf-8", errors="replace"))
+        if not isinstance(info, dict):
+            return ToolResult(text=f"Phản hồi Wikipedia tiếng Việt không hợp lệ cho '{topic}'.", ok=False)
 
-    title = info.get("title", target)
-    extract = (info.get("extract") or "").strip()
-    page_url = info.get("content_urls", {}).get("desktop", {}).get("page", "")
+    title = str(info.get("title") or target)
+    extract = str(info.get("extract") or "").strip()
+    page_url = str(info.get("content_urls", {}).get("desktop", {}).get("page", ""))
     return ToolResult(
         text=f"Wikipedia tiếng Việt — {title}:\n{extract[:650]}",
         data={"title": title, "url": page_url},
@@ -244,9 +227,9 @@ async def _handle_wiki_vi(args: dict[str, Any], _ctx: ToolContext) -> ToolResult
 
 
 async def _handle_language_helper(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    lang = str(args.get("language") or "Tiếng Anh").strip()
-    phrase = str(args.get("phrase") or "").strip()
-    mode = str(args.get("mode") or "explain").strip().lower()
+    lang = str(args.get("language") or "Tiếng Anh").strip()[:60]
+    phrase = str(args.get("phrase") or "").strip()[:500]
+    mode = str(args.get("mode") or "explain").strip().lower()[:32]
     if not phrase:
         return ToolResult(text="Vui lòng nhập từ, câu hoặc chủ đề cần học ngoại ngữ.", ok=False)
     audience = "trẻ em (dễ hiểu, ví dụ vui vẻ, thân thiện)" if ctx.kids_mode else "thành viên trong gia đình (ngắn gọn, dễ áp dụng)"

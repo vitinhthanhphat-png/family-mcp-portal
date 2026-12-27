@@ -15,14 +15,19 @@ from app.gateways.xiaozhi_wss import handle_mcp_jsonrpc
 from app.main import create_app
 
 
-def _make_client(tmp_path: Path, admin_password: str = "", api_token: str = "") -> TestClient:
+def _make_client(
+    tmp_path: Path,
+    admin_password: str = "",
+    api_token: str = "",
+    public_base_url: str = "",
+) -> TestClient:
     cfg = Settings(
         port=8090,
         data_dir=tmp_path,
         db_path=tmp_path / "api_test.db",
         admin_password=admin_password,
         api_token=api_token,
-        public_base_url="https://mcp.test.local",
+        public_base_url=public_base_url,
         music_server_url="",
         tz="Asia/Ho_Chi_Minh",
     )
@@ -52,6 +57,31 @@ def test_portal_crud_gemini_and_standard_mcp(tmp_path: Path):
         assert r_dev.status_code == 200
         dev = r_dev.json()["device"]
         tok = dev["device_token"]
+        assert tok.startswith("fmp_")
+        assert dev["device_token_preview"].startswith("fmp_") and "****" in dev["device_token_preview"]
+        assert dev["wss_url"] == ""
+
+        # GET /api/devices MUST mask device_token (no plaintext token) and never expose raw wss_url
+        r_xz = client.post(
+            "/api/devices",
+            json={
+                "name": "XiaoZhi Phòng Khách",
+                "kind": "xiaozhi_wss",
+                "wss_url": "wss://api.xiaozhi.me/mcp/?token=super_secret_wss_tok_9999",
+            },
+        )
+        assert r_xz.status_code == 200
+        xz_dev = r_xz.json()["device"]
+        assert xz_dev["wss_url"] == ""
+        assert "super_secret_wss_tok_9999" not in xz_dev["wss_url_masked"]
+
+        listed = client.get("/api/devices")
+        assert listed.status_code == 200
+        for item in listed.json()["devices"]:
+            assert "device_token" not in item
+            assert item["device_token_preview"].startswith("fmp_") and "****" in item["device_token_preview"]
+            assert item["wss_url"] == ""
+            assert "super_secret_wss_tok_9999" not in item["wss_url_masked"]
 
         # 3. Gemini Bootstrap must enforce Kids Mode (safety prompt + no unsafe tools + Google-valid names)
         boot = client.get("/v1/gemini/bootstrap", headers={"Authorization": f"Bearer {tok}"})
@@ -151,7 +181,15 @@ def test_xiaozhi_mcp_pagination_and_tool_call(tmp_path: Path):
 
 
 def test_admin_password_guard_for_internet_mode(tmp_path: Path):
-    with _make_client(tmp_path, admin_password="SuperSecretFamily2026!", api_token="global_tok") as client:
+    with _make_client(
+        tmp_path,
+        admin_password="SuperSecretFamily2026!",
+        api_token="global_tok",
+        public_base_url="https://mcp.test.local",
+    ) as client:
+        # Protected mode /health returns minimal payload without version/tool telemetry
+        h = client.get("/health")
+        assert h.status_code == 200 and h.json() == {"ok": True}
         # Unauthenticated portal API blocked
         assert client.get("/api/overview").status_code == 401
         # Valid X-Admin-Password passes

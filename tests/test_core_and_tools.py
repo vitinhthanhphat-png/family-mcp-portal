@@ -118,11 +118,40 @@ def test_pack3_family_hub_fts5_and_kids_policy(tmp_path: Path):
     deleted = asyncio.run(reg.execute("family_memory_delete", {"memory_id": mem_id}, adult_ctx))
     assert deleted.ok
 
-    # Reminders & Shopping
-    r_add = asyncio.run(reg.execute("family_reminders", {"action": "add", "title": "Uống thuốc huyết áp", "due_text": "08:00"}, adult_ctx))
-    assert r_add.ok
-    r_list = asyncio.run(reg.execute("family_reminders", {"action": "list"}, kids_ctx))
-    assert r_list.ok and "huyết áp" in r_list.text
+    # Reminders & Shopping: shared ("chung") visible to kids_ctx, adult private ("ba") isolated from kids_ctx
+    r_shared = asyncio.run(
+        reg.execute(
+            "family_reminders",
+            {"action": "add", "member_tag": "chung", "title": "Uống thuốc huyết áp cho ông", "due_text": "08:00"},
+            adult_ctx,
+        )
+    )
+    assert r_shared.ok
+    r_private = asyncio.run(
+        reg.execute(
+            "family_reminders",
+            {"action": "add", "title": "Họp ngân hàng của ba", "due_text": "14:00"},
+            adult_ctx,
+        )
+    )
+    assert r_private.ok and r_private.data["member_tag"] == "ba"
+
+    r_list_kids = asyncio.run(reg.execute("family_reminders", {"action": "list"}, kids_ctx))
+    assert r_list_kids.ok
+    assert "huyết áp" in r_list_kids.text
+    assert "Họp ngân hàng" not in r_list_kids.text
+
+    # Kids mode MUST NOT complete an adult private reminder
+    r_done_kids = asyncio.run(
+        reg.execute("family_reminders", {"action": "done", "reminder_id": r_private.data["id"]}, kids_ctx)
+    )
+    assert not r_done_kids.ok
+
+    # Adult CAN complete their own private reminder
+    r_done_adult = asyncio.run(
+        reg.execute("family_reminders", {"action": "done", "reminder_id": r_private.data["id"]}, adult_ctx)
+    )
+    assert r_done_adult.ok
 
     s_add = asyncio.run(reg.execute("family_shopping_meal", {"action": "add", "item": "Sữa tươi", "qty": "2 lốc"}, adult_ctx))
     assert s_add.ok
@@ -144,13 +173,27 @@ def test_pack4_quiz_and_r1_music_integration(tmp_path: Path, monkeypatch: pytest
     life2 = asyncio.run(reg.execute("family_quiz", {"action": "lifeline"}, ctx))
     assert not life2.ok
 
-    # Mock httpx.AsyncClient to verify exact R1 Music Server API calls & /k/<key> preservation
+    # Mock httpx.AsyncClient (including streaming) to verify exact R1 Music Server API calls & /k/<key> preservation
     seen_urls: list[str] = []
 
     class FakeResp:
         def __init__(self, payload: Any, status_code: int = 200):
             self._payload = payload
             self.status_code = status_code
+            import json as _json
+
+            self._raw = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.headers = {"content-type": "application/json", "content-length": str(len(self._raw))}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any):
+            return False
+
+        async def aiter_bytes(self, chunk_size: int = 16384):
+            for i in range(0, len(self._raw), max(1, chunk_size)):
+                yield self._raw[i : i + chunk_size]
 
         def raise_for_status(self) -> None:
             if self.status_code >= 400:
@@ -169,7 +212,7 @@ def test_pack4_quiz_and_r1_music_integration(tmp_path: Path, monkeypatch: pytest
         async def __aexit__(self, *args: Any):
             return False
 
-        async def get(self, url: str, params: dict[str, Any] | None = None, **kwargs: Any):
+        def _build_resp(self, url: str) -> FakeResp:
             seen_urls.append(url)
             if url.endswith("/stream_pcm"):
                 return FakeResp(
@@ -186,6 +229,12 @@ def test_pack4_quiz_and_r1_music_integration(tmp_path: Path, monkeypatch: pytest
             if url.endswith("/radio"):
                 return FakeResp([{"name": "VOV Giao Thông", "url": "http://radio.local/vov"}])
             return FakeResp({}, 404)
+
+        async def get(self, url: str, params: dict[str, Any] | None = None, **kwargs: Any):
+            return self._build_resp(url)
+
+        def stream(self, method: str, url: str, params: dict[str, Any] | None = None, **kwargs: Any):
+            return self._build_resp(url)
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
 

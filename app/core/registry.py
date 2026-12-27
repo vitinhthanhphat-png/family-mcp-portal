@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any
 
 from app.core.plugin_base import ToolContext, ToolDefinition, ToolPackInfo, ToolResult
+from app.security import redact_secrets
+
+logger = logging.getLogger("family_mcp.registry")
 
 
 class PluginRegistry:
@@ -22,6 +26,9 @@ class PluginRegistry:
             if tool.pack_id != pack.id:
                 raise ValueError(f"Tool {tool.name} pack_id mismatch ({tool.pack_id} != {pack.id})")
             self._tools[tool.name] = tool
+
+    def registered_pack_ids(self) -> set[str]:
+        return set(self._packs.keys())
 
     def list_packs(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -103,13 +110,13 @@ class PluginRegistry:
 
         tool = self._tools.get(clean_name)
         if not tool:
-            res = ToolResult(text=f"Không tìm thấy công cụ '{tool_name}'.", ok=False)
-            ctx.db.log_tool_call(ctx.device_id, ctx.gateway, clean_name, False, 0, res.text)
+            res = ToolResult(text=f"Không tìm thấy công cụ '{redact_secrets(tool_name)[:64]}'.", ok=False)
+            ctx.db.log_tool_call(ctx.device_id, ctx.gateway, clean_name[:64], False, 0, redact_secrets(res.text))
             return res
 
         if enabled_packs is not None and tool.pack_id not in set(enabled_packs):
             res = ToolResult(text=f"Nhóm công cụ '{tool.pack_id}' đang tắt trên thiết bị này.", ok=False)
-            ctx.db.log_tool_call(ctx.device_id, ctx.gateway, tool.name, False, 0, res.text)
+            ctx.db.log_tool_call(ctx.device_id, ctx.gateway, tool.name, False, 0, redact_secrets(res.text))
             return res
 
         if ctx.kids_mode and not tool.kids_safe:
@@ -117,16 +124,25 @@ class PluginRegistry:
                 text="Công cụ này đang khóa trong Chế độ Trẻ em (Kids Mode). Nhờ ba mẹ mở nếu cần nhé!",
                 ok=False,
             )
-            ctx.db.log_tool_call(ctx.device_id, ctx.gateway, tool.name, False, 0, res.text)
+            ctx.db.log_tool_call(ctx.device_id, ctx.gateway, tool.name, False, 0, redact_secrets(res.text))
             return res
 
         try:
             res = await asyncio.wait_for(tool.handler(args or {}, ctx), timeout=timeout_sec)
         except asyncio.TimeoutError:
             res = ToolResult(text=f"Công cụ '{tool.title_vi}' phản hồi quá thời gian ({int(timeout_sec)}s).", ok=False)
+        except ValueError as exc:
+            safe_detail = redact_secrets(str(exc))[:180]
+            logger.warning("Tool '%s' validation/value error: %s", tool.name, safe_detail)
+            res = ToolResult(text=f"Lỗi khi chạy '{tool.title_vi}': {safe_detail}", ok=False)
         except Exception as exc:
-            res = ToolResult(text=f"Lỗi khi chạy '{tool.title_vi}': {exc}", ok=False)
+            logger.warning("Tool '%s' execution failed (%s): %s", tool.name, type(exc).__name__, redact_secrets(str(exc)))
+            res = ToolResult(
+                text=f"Lỗi khi chạy '{tool.title_vi}': Không thể hoàn thành yêu cầu lúc này, vui lòng thử lại sau.",
+                ok=False,
+            )
 
         elapsed = int((time.monotonic() - t0) * 1000)
-        ctx.db.log_tool_call(ctx.device_id, ctx.gateway, tool.name, res.ok, elapsed, res.text)
+        safe_summary = redact_secrets(res.text)
+        ctx.db.log_tool_call(ctx.device_id, ctx.gateway, tool.name, res.ok, elapsed, safe_summary)
         return res
