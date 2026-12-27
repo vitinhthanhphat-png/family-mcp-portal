@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Vietnamese text normalization & offline-accurate Vietnamese Lunar Calendar (UTC+7).
 Based on Ho Ngoc Duc's astronomical lunar calendar algorithm (public domain / MIT).

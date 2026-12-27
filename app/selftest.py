@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Fast self-test executed before promoting any downloaded update bundle."""
 
 from __future__ import annotations

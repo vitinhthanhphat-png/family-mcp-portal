@@ -74,7 +74,7 @@ jobs:
 
           v = os.environ["APP_VERSION"]
           Path("app/__init__.py").write_text(
-              f'# SPDX-License-Identifier: MIT\n"""Family MCP Portal — Modular Monolith."""\n__version__ = {v!r}\n',
+              f'# SPDX-License-Identifier: AGPL-3.0-or-later\n"""Family MCP Portal — Modular Monolith."""\n__version__ = {v!r}\n',
               encoding="utf-8",
           )
           PY

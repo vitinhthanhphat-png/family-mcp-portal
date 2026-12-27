@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Gemini Live REST Gateway:
   - GET  /v1/gemini/bootstrap : returns ready-to-use systemInstruction + functionDeclarations

@@ -1,4 +1,7 @@
-# Family MCP Portal (MIT · Docker Self-Hosted)
+# Family MCP Portal (AGPL-3.0 · Docker Self-Hosted)
+
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
+[![Docker Multi-Arch](https://img.shields.io/badge/docker-linux%2Famd64%20%7C%20linux%2Farm64-2496ED.svg)](#khởi-chạy-nhanh-bằng-docker)
 
 Cổng **MCP (Model Context Protocol)** tự host cho **trợ lý gia đình Việt Nam** (Ông Bà · Bố Mẹ · Các bé), dùng chung đồng thời cho:
 - **`xiaozhi.me`** (dán Link WSS → tự động nối outbound WebSocket, **không cần mở port NAT** kể cả khi chạy trên NAS/PC cá nhân!).
@@ -60,3 +63,14 @@ Giống cơ chế của `TechshareVN-Music-Server-for-AI`:
   2. Bấm **Cập nhật ngay** (`POST /api/updates/app`): tải `family-mcp-portal-bundle.tar.gz` + `SHA256SUMS`, xác thực mã băm **SHA-256**, giải nén an toàn chống zip-slip, chạy `python -m app.selftest`, lưu vào `/data/releases/staged` rồi yêu cầu `supervisor.py` (exit `42`) tráo bản mới mà **không cần build lại Docker image**.
   3. **Auto-Rollback:** Nếu bản mới lỗi/crash trong `< 10 giây` đầu, `supervisor.py` tự động khôi phục lại `/data/releases/prev` (hoặc bản mặc định trong image). Bạn cũng có thể bấm **Khôi phục bản cũ (Rollback)** bất cứ lúc nào.
 - Khi đẩy tag `v*.*.*` (ví dụ `git tag v0.1.0 && git push origin v0.1.0`), GitHub Actions (`.github/workflows/release.yml`) tự động chạy `pytest`, đóng gói bundle + `SHA256SUMS`, tạo GitHub Release và đẩy Docker image đa kiến trúc (`linux/amd64`, `linux/arm64`) lên GHCR!
+
+---
+
+## Giấy phép (License)
+
+Copyright © 2026 **TechshareVN**.
+
+Dự án được phát hành theo giấy phép **[GNU Affero General Public License v3.0 (AGPL-3.0-or-later)](./LICENSE)**:
+- Miễn phí cho cá nhân, gia đình và cộng đồng tự triển khai (self-host) trên PC, NAS, Raspberry Pi hoặc VPS.
+- Mọi tổ chức/cá nhân chỉnh sửa mã nguồn và vận hành thành dịch vụ mạng (SaaS / Web Portal) cho người dùng khác **bắt buộc phải công khai lại toàn bộ mã nguồn đã sửa đổi** theo cùng giấy phép AGPL-3.0.
+- Các đơn vị có nhu cầu tích hợp mã đóng hoặc cấp phép thương mại riêng (*Commercial / Dual License*), vui lòng liên hệ **TechshareVN**.

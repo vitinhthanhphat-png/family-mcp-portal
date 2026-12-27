@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 SHA-256 verified self-updater with staged activation & 1-click rollback
 (modeled directly after TechshareVN-Music-Server-for-AI).

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Zero-downtime container supervisor with atomic bundle promotion & automatic fast-crash rollback.
 Matches TechshareVN-Music-Server-for-AI's supervisor design (exit code 42 -> swap staged & restart;

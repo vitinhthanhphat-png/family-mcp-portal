@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 XiaoZhi.me Outbound MCP WebSocket Manager.
 Maintains persistent outbound WSS connections for every registered `xiaozhi_wss` device

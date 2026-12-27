@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Single Source of Truth for Family MCP Portal environment settings."""
 
 from __future__ import annotations

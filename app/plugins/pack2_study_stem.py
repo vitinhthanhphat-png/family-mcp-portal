@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Pack 2 — Học tập & Tri thức (study_stem):
   7. math_solver     : Giải Toán chính xác bằng SymPy trên server (không eval, không bịa số)

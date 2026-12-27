@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Pack 4 — Giải trí, Thiếu nhi & Nhạc R1 (kids_media):
  16. kids_story   : Truyện cổ tích, truyện đêm khuya, kỹ năng sống & tiếu lâm VN

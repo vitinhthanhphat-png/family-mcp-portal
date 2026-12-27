@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Thin FastAPI application orchestrator for Family MCP Portal (Modular Monolith)."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """SQLite WAL + FTS5 persistent store for Family MCP Portal."""
 
 from __future__ import annotations

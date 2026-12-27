@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Core contracts for Family MCP Portal tool plugins (1 definition -> 3 protocols)."""
 
 from __future__ import annotations

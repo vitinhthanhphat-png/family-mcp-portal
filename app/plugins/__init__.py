@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Plugin pack loader registering all 4 Family MCP Portal packs."""
 
 from __future__ import annotations

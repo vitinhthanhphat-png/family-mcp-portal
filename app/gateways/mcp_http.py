@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Standard MCP JSON-RPC 2.0 over HTTP (/mcp) for Claude, n8n, Flutter & future clients."""
 
 from __future__ import annotations

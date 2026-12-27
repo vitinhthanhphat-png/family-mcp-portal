@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Unit and integration tests for SHA-256 self-updater, supervisor rollback, and /api/updates routes."""
 
 from __future__ import annotations

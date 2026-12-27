@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Central PluginRegistry enforcing per-device packs, kids_mode policy, timeouts & audit logs."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Integration tests for XiaoZhi MCP JSON-RPC, Gemini Live Gateway, Standard /mcp, and Portal API."""
 
 from __future__ import annotations

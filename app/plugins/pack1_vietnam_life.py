@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Pack 1 — Đời sống Việt Nam (vietnam_life):
   1. vn_weather         : Thời tiết địa phương qua Open-Meteo (miễn phí, không cần API key)

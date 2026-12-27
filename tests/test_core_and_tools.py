@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Unit tests for core modules, Lunar Calendar, STEM, Family Hub, Quiz & R1 Music integration."""
 
 from __future__ import annotations

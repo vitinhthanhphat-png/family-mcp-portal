@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """
 Pack 3 — Gia đình chung (family_hub · SQLite + FTS5 tiếng Việt):
  11. family_memory_save   : Lưu / cập nhật ghi nhớ gia đình (gắn nhãn chung / ba / me / ong_ba / be)

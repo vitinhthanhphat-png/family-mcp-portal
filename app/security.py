@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Security helpers for Local LAN vs Public Internet deployment."""
 
 from __future__ import annotations

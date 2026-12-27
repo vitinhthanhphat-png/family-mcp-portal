@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Portal REST API for Web UI (Devices, Packs, Tool Sandbox, Family Hub, R1 Music Settings, Logs)."""
 
 from __future__ import annotations
