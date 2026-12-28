@@ -332,45 +332,132 @@ async def _handle_vn_news(args: dict[str, Any], _ctx: ToolContext) -> ToolResult
     return ToolResult(text="\n".join(lines), data={"source": title_src, "items": items})
 
 
-async def _handle_web_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    query = str(args.get("query") or "").strip()[:200]
-    if not query:
-        return ToolResult(text="Vui lòng nhập từ khóa cần tìm.", ok=False)
-    max_results = max(1, min(int(args.get("max_results") or 4), 6))
-    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}&kl=vn-vi" + ("&kp=1" if ctx.kids_mode else "")
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+async def _search_google_news_rss(
+    client: httpx.AsyncClient, query: str, max_results: int
+) -> list[dict[str, str]]:
+    url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=vi&gl=VN&ceid=VN:vi"
+    try:
         status_code, body, _ = await fetch_bounded_bytes(
             client,
             "GET",
             url,
             max_bytes=MAX_HTML_HTTP_BYTES,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
-            },
+            headers={"User-Agent": "FamilyMcpPortal/0.2 (+https://github.com/vitinhthanhphat-png/family-mcp-portal)"},
             follow_redirects=False,
         )
+    except Exception:
+        return []
     if status_code != 200:
-        return ToolResult(text=f"Không thể tìm kiếm web lúc này (HTTP {status_code}).", ok=False)
-    soup = BeautifulSoup(body.decode("utf-8", errors="replace"), "html.parser")
+        return []
+    xml_text = body.decode("utf-8", errors="replace")
+    if _XML_DANGEROUS_DECL_RE.search(xml_text):
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
     results: list[dict[str, str]] = []
-    for node in soup.select(".result__body")[:max_results]:
-        title_el = node.select_one(".result__a")
-        snip_el = node.select_one(".result__snippet")
-        url_el = node.select_one(".result__url")
-        if not title_el:
+    for item in root.findall(".//item")[:max_results]:
+        title = (item.findtext("title") or "").strip()
+        source = (item.findtext("source") or "").strip()
+        pub_date = (item.findtext("pubDate") or "").strip()
+        if not title:
             continue
-        results.append(
-            {
-                "title": title_el.get_text(" ", strip=True),
-                "snippet": snip_el.get_text(" ", strip=True) if snip_el else "",
-                "source": url_el.get_text(" ", strip=True) if url_el else "",
-            }
+        snippet = f"Đăng: {pub_date}" if pub_date else ""
+        results.append({"title": title, "snippet": snippet, "source": source or "Google News VN"})
+    return results
+
+
+async def _search_wikipedia_vi(
+    client: httpx.AsyncClient, query: str, max_results: int
+) -> list[dict[str, str]]:
+    url = (
+        "https://vi.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1"
+        f"&srlimit={max_results}&srsearch={quote_plus(query)}"
+    )
+    try:
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            url,
+            max_bytes=MAX_API_HTTP_BYTES,
+            headers={"User-Agent": "FamilyMcpPortal/0.2 (+https://github.com/vitinhthanhphat-png/family-mcp-portal)"},
+            follow_redirects=False,
         )
+    except Exception:
+        return []
+    if status_code != 200:
+        return []
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return []
+    results: list[dict[str, str]] = []
+    for item in (data.get("query", {}).get("search") or [])[:max_results]:
+        title = str(item.get("title") or "").strip()
+        raw_snip = str(item.get("snippet") or "")
+        snip = BeautifulSoup(raw_snip, "html.parser").get_text(" ", strip=True)[:180]
+        if title:
+            results.append({"title": title, "snippet": snip, "source": "vi.wikipedia.org"})
+    return results
+
+
+async def _handle_web_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    query = str(args.get("query") or "").strip()[:200]
+    if not query:
+        return ToolResult(text="Vui lòng nhập từ khóa cần tìm.", ok=False)
+    max_results = max(1, min(int(args.get("max_results") or 4), 6))
+    results: list[dict[str, str]] = []
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        # 1. Primary: Google News RSS VN (reliable HTTP 200 real-time Vietnamese news & web topics)
+        results = await _search_google_news_rss(client, query, max_results)
+
+        # 2. Secondary: Vietnamese Wikipedia Search API (factual/encyclopedic fallback)
+        if not results:
+            results = await _search_wikipedia_vi(client, query, max_results)
+
+        # 3. Last-resort fallback: DuckDuckGo HTML (skip silently on anti-bot HTTP 202)
+        if not results:
+            ddg_url = (
+                f"https://html.duckduckgo.com/html/?q={quote_plus(query)}&kl=vn-vi"
+                + ("&kp=1" if ctx.kids_mode else "")
+            )
+            try:
+                status_code, body, _ = await fetch_bounded_bytes(
+                    client,
+                    "GET",
+                    ddg_url,
+                    max_bytes=MAX_HTML_HTTP_BYTES,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
+                    },
+                    follow_redirects=False,
+                )
+                if status_code == 200:
+                    soup = BeautifulSoup(body.decode("utf-8", errors="replace"), "html.parser")
+                    for node in soup.select(".result__body")[:max_results]:
+                        title_el = node.select_one(".result__a")
+                        snip_el = node.select_one(".result__snippet")
+                        url_el = node.select_one(".result__url")
+                        if not title_el:
+                            continue
+                        results.append(
+                            {
+                                "title": title_el.get_text(" ", strip=True),
+                                "snippet": snip_el.get_text(" ", strip=True) if snip_el else "",
+                                "source": url_el.get_text(" ", strip=True) if url_el else "",
+                            }
+                        )
+            except Exception:
+                pass
+
     if not results:
         return ToolResult(text=f"Không tìm thấy kết quả công khai cho '{query}'.", ok=False)
     lines = [f"Kết quả tìm kiếm cho '{query}':"]
     for i, item in enumerate(results, 1):
-        lines.append(f"{i}. {item['title']} ({item['source']}): {item['snippet']}")
+        detail = f": {item['snippet']}" if item.get("snippet") else ""
+        lines.append(f"{i}. {item['title']} ({item['source']}){detail}")
     return ToolResult(text="\n".join(lines), data={"query": query, "results": results})
 
 
@@ -576,7 +663,7 @@ def register(registry: PluginRegistry) -> None:
                 title_vi="Đọc Tin Tức 24h",
                 description="Tổng hợp các bản tin mới nhất tại Việt Nam theo chuyên mục thời sự, kinh doanh, công nghệ, thể thao, giáo dục, sức khỏe.",
                 example_prompt="Đọc tin mới nhất hôm nay",
-                kids_safe=False,
+                kids_safe=True,
                 parameters={
                     "type": "object",
                     "properties": {
@@ -594,8 +681,8 @@ def register(registry: PluginRegistry) -> None:
                 name="web_search",
                 pack_id=PACK_INFO.id,
                 title_vi="Tìm Kiếm Internet",
-                description="Tra cứu thông tin thời gian thực trên Internet qua DuckDuckGo khi cần thông tin mới nhất.",
-                example_prompt="Tìm thông tin về lịch nghỉ lễ năm nay",
+                description="Tra cứu tin tức thời gian thực và thông tin mới nhất trên Internet (Google News VN & Wikipedia VI).",
+                example_prompt="Tìm tin tức mới hôm nay hoặc lịch nghỉ lễ năm nay",
                 kids_safe=True,
                 parameters={
                     "type": "object",
