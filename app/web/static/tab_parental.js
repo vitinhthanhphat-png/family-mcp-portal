@@ -3,6 +3,11 @@
 'use strict';
 
 import { $, api, el } from './core.js';
+import { clearQrCanvas, renderQrToCanvas } from './qr_canvas.js';
+
+function isSafeUrl(url){
+  return typeof url === 'string' && (url.startsWith('/') || /^https?:\/\//i.test(url));
+}
 
 const MODE_LABELS = {
   free: ['🟢 Tự do', 'b-ok'],
@@ -98,24 +103,41 @@ function renderChildren(children){
     const epNodes = (ch.endpoints || []).map(ep => {
       const st = String(ep.last_state || 'unknown');
       const stCls = st === 'online' ? 'b-ok' : (st === 'locked' ? 'b-bad' : 'b-warn');
+      const isAgent = ep.platform === 'windows_agent' || ep.platform === 'android_agent' || ep.platform === 'android_tv_agent';
+      const metaParts = [ep.lan_ip || ep.adguard_client_id || ep.id];
+      if(ep.agent_version){
+        metaParts.push(`v${String(ep.agent_version).replace(/^v/i, '')}`);
+      }
+      if(ep.last_foreground_app){
+        metaParts.push(`đang mở: ${ep.last_foreground_app}`);
+      }
+
+      const badges = [];
+      if(ep.ws_online === true){
+        badges.push(el('span', { className: 'badge b-ok' }, '🟢 WSS ONLINE'));
+      }
+      badges.push(el('span', { className: `badge ${stCls}` }, st.toUpperCase()));
+
       const btns = [];
       if(ep.platform === 'android_tv_adb'){
         btns.push(el('button', { type: 'button', className: 'btn sec sm', dataset: { pcAction: 'adb-test', id: ep.id } }, 'Test ADB'));
       }
-      if(ep.platform === 'windows_agent' || ep.platform === 'android_agent' || ep.platform === 'android_tv_agent'){
+      if(ep.platform === 'ios_doh'){
+        btns.push(el('button', { type: 'button', className: 'btn sec sm', dataset: { pcAction: 'ios-qr', id: ep.id, name: ep.name } }, '🍎 QR / Tải iOS DoH'));
+      }
+      if(isAgent){
         btns.push(el('button', { type: 'button', className: 'btn sec sm', dataset: { pcAction: 'pair-code', id: ep.id, name: ep.name } }, '🔗 Mã ghép'));
+        btns.push(el('button', { type: 'button', className: 'btn warn sm', dataset: { pcAction: 'cmd-lock', id: ep.id, name: ep.name } }, '🔒 Khóa máy'));
+        btns.push(el('button', { type: 'button', className: 'btn sec sm', dataset: { pcAction: 'cmd-toast', id: ep.id, name: ep.name } }, '💬 Nhắn màn hình'));
       }
       btns.push(el('button', { type: 'button', className: 'btn dan sm', dataset: { pcAction: 'del-ep', id: ep.id } }, 'Xóa'));
       return el('div', { className: 'ep-row' },
         el('div', null,
           el('b', null, `${PLATFORM_ICONS[ep.platform] || ep.platform} · ${ep.name}`),
-          el('div', { className: 'muted mono-sm' },
-            `${ep.lan_ip || ep.adguard_client_id || ep.id}` +
-            (ep.last_foreground_app ? ` · đang mở: ${ep.last_foreground_app}` : '')
-          )
+          el('div', { className: 'muted mono-sm' }, metaParts.join(' · '))
         ),
-        el('div', { className: 'row' },
-          el('span', { className: `badge ${stCls}` }, st.toUpperCase()),
+        el('div', { className: 'ep-actions' },
+          ...badges,
           ...btns
         )
       );
@@ -197,6 +219,7 @@ function renderInfra(infra){
 
   $('pc-infra-badges').replaceChildren(
     el('span', { className: `badge ${ag.configured ? 'b-ok' : 'b-warn'}` }, `AdGuard: ${ag.mode || 'none'}`),
+    el('span', { className: `badge ${ag.doh_url ? 'b-ok' : 'b-warn'}` }, ag.doh_url ? 'iOS DoH: Đã bật' : 'iOS DoH: Chưa cấu hình'),
     el('span', { className: `badge ${adb.enabled && adb.library_available ? 'b-ok' : 'b-warn'}` },
       adb.library_available ? (adb.enabled ? 'ADB TV: Sẵn sàng' : 'ADB TV: Đang khóa') : 'ADB TV: Cần image v0.2.0+'
     ),
@@ -213,7 +236,9 @@ function renderInfra(infra){
   $('pc-ag-user').value = ag.username || '';
   $('pc-ag-user').readOnly = Boolean(ag.env_locked);
   $('pc-ag-pass').readOnly = Boolean(ag.env_locked);
-  $('btn-pc-save-ag').disabled = Boolean(ag.env_locked);
+  $('pc-ag-doh').value = ag.doh_url || '';
+  $('pc-ag-doh').readOnly = Boolean(ag.doh_env_locked ?? ag.env_locked);
+  $('btn-pc-save-ag').disabled = Boolean(ag.env_locked && (ag.doh_env_locked ?? true));
 
   $('pc-tg-chats').value = (tg.allowed_chat_ids || []).join(', ');
   $('pc-tg-report').value = infra.daily_report_hhmm || '21:00';
@@ -324,6 +349,14 @@ export function bindParentalEvents(){
   $('btn-pc-pair-close').addEventListener('click', () => {
     $('pc-pair-box').classList.add('hidden');
     $('pc-pair-code').textContent = '';
+    clearQrCanvas($('pc-pair-qr'));
+  });
+  $('btn-pc-ios-close').addEventListener('click', () => {
+    $('pc-ios-box').classList.add('hidden');
+    $('pc-ios-enroll-url').textContent = '';
+    $('pc-ios-meta').textContent = '';
+    $('pc-ios-dl').setAttribute('href', '#');
+    clearQrCanvas($('pc-ios-qr'));
   });
 
   $('btn-pc-load-ag-clients').addEventListener('click', async () => {
@@ -350,6 +383,7 @@ export function bindParentalEvents(){
           url: $('pc-ag-url').value.trim(),
           username: $('pc-ag-user').value.trim(),
           password: pwd ? pwd : null,
+          doh_url: $('pc-ag-doh').value.trim(),
         }),
       });
       $('pc-ag-pass').value = '';
@@ -455,9 +489,50 @@ export function bindParentalEvents(){
         $('pc-ag-out').textContent = JSON.stringify(r, null, 2);
       } else if(pcAction === 'pair-code'){
         const r = await api('/api/parental/endpoints/' + encodeURIComponent(id) + '/pair-code', { method: 'POST' });
-        $('pc-pair-title').textContent = `🔗 Mã ghép nối cho "${name || id}" (hết hạn: ${r.expires_at})`;
-        $('pc-pair-code').textContent = r.pairing_code || '';
+        const code = String(r.pairing_code || '');
+        $('pc-pair-title').textContent = `🔗 Mã ghép nối cho "${name || id}" (hết hạn: ${r.expires_at || '5 phút'})`;
+        $('pc-pair-code').textContent = code;
+        renderQrToCanvas($('pc-pair-qr'), JSON.stringify({ u: window.location.origin, c: code }));
         $('pc-pair-box').classList.remove('hidden');
+      } else if(pcAction === 'ios-qr'){
+        const r = await api('/api/parental/endpoints/' + encodeURIComponent(id) + '/ios-enroll-link', { method: 'POST' });
+        const rawEnroll = String(r.enroll_url || r.url || r.enroll_path || '');
+        const enrollTarget = rawEnroll || (r.token ? `/enroll/ios/${encodeURIComponent(r.token)}.mobileconfig` : '');
+        const fullEnrollUrl = enrollTarget.startsWith('/') ? (window.location.origin + enrollTarget) : enrollTarget;
+        const directHref = '/api/parental/endpoints/' + encodeURIComponent(id) + '/ios-profile';
+        $('pc-ios-title').textContent = `🍎 QR Code iOS DoH cho "${name || id}" (hết hạn: ${r.expires_at || '5 phút'})`;
+        $('pc-ios-enroll-url').textContent = fullEnrollUrl || directHref;
+        $('pc-ios-meta').textContent = r.doh_client_id ? `ClientID: ${r.doh_client_id}` : '';
+        $('pc-ios-dl').setAttribute('href', isSafeUrl(directHref) ? directHref : '#');
+        if(isSafeUrl(fullEnrollUrl)){
+          renderQrToCanvas($('pc-ios-qr'), fullEnrollUrl);
+        } else {
+          clearQrCanvas($('pc-ios-qr'));
+        }
+        $('pc-ios-box').classList.remove('hidden');
+      } else if(pcAction === 'cmd-lock'){
+        if(!confirm(`Khóa màn hình thiết bị "${name || id}" ngay bây giờ?`)) return;
+        const r = await api('/api/parental/endpoints/' + encodeURIComponent(id) + '/command', {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'lock_now',
+            params: { reason: 'Phụ huynh đã khóa máy từ xa.' },
+          }),
+        });
+        setPcMsg(r.detail || r.summary_vi || `Đã gửi lệnh khóa máy tới "${name || id}".`, false);
+        await loadParental();
+      } else if(pcAction === 'cmd-toast'){
+        const msg = prompt(`Nhập lời nhắn hiển thị trên màn hình "${name || id}":`, 'Sắp hết giờ dùng máy rồi con ơi!');
+        if(!msg || !msg.trim()) return;
+        const text = msg.trim();
+        const r = await api('/api/parental/endpoints/' + encodeURIComponent(id) + '/command', {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'toast',
+            params: { title: 'Thông báo từ Ba Mẹ', body: text, level: 'info' },
+          }),
+        });
+        setPcMsg(r.detail || r.summary_vi || `Đã gửi lời nhắn tới "${name || id}".`, false);
       } else if(pcAction === 'decide'){
         btn.disabled = true;
         const body = { decision };

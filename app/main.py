@@ -20,13 +20,14 @@ from app.config import Settings, load_settings
 from app.core.registry import PluginRegistry
 from app.core.updater import RESTART_EXIT_CODE, AppUpdater
 from app.db import Database
+from app.gateways.agent_wss import AgentWssHub, router as agent_ws_router
 from app.gateways.gemini_api import router as gemini_router
 from app.gateways.mcp_http import router as mcp_router
 from app.gateways.xiaozhi_wss import XiaoZhiWssManager
 from app.parental.scheduler import ParentalScheduler
 from app.parental.service import ParentalService
 from app.plugins import register_all_packs
-from app.routes.parental_api import router as parental_router
+from app.routes.parental_api import ios_enroll_router, router as parental_router
 from app.routes.portal_api import router as portal_router
 from app.security import (
     AuthRateLimiter,
@@ -141,6 +142,7 @@ class SecurityHeadersMiddleware:
             or path.startswith("/api/")
             or path == "/v1"
             or path.startswith("/v1/")
+            or path.startswith("/enroll/")
         )
         is_static_path = path.startswith("/static/")
         add_hsts = self._is_https_scope(scope)
@@ -183,7 +185,8 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
     db = Database(cfg.db_path)
     registry = PluginRegistry()
     register_all_packs(registry)
-    parental = ParentalService(db=db, settings=cfg)
+    agent_hub = AgentWssHub()
+    parental = ParentalService(db=db, settings=cfg, agent_hub=agent_hub)
     parental_scheduler = ParentalScheduler(parental)
     wss_mgr = XiaoZhiWssManager(db=db, registry=registry, settings=cfg, parental=parental)
     on_restart = (lambda: os._exit(RESTART_EXIT_CODE)) if os.environ.get("FMP_SUPERVISED") == "1" else None
@@ -202,6 +205,7 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
                 await parental_scheduler.stop()
                 await parental.telegram.stop()
                 await wss_mgr.stop_all()
+            await agent_hub.close_all(code=1001)
             db.close()
 
     docs_enabled = (not is_protected_mode(cfg)) or cfg.enable_docs
@@ -216,6 +220,7 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
     app.state.settings = cfg
     app.state.db = db
     app.state.registry = registry
+    app.state.agent_hub = agent_hub
     app.state.parental = parental
     app.state.parental_scheduler = parental_scheduler
     app.state.wss_mgr = wss_mgr
@@ -271,6 +276,8 @@ def create_app(settings: Settings | None = None, start_wss: bool = True) -> Fast
 
     app.include_router(portal_router)
     app.include_router(parental_router)
+    app.include_router(ios_enroll_router)
+    app.include_router(agent_ws_router)
     app.include_router(gemini_router)
     app.include_router(mcp_router)
     return app

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Phiên bản phát hành (không cần tiền tố v, ví dụ: 0.1.0)"
+        description: "Phiên bản phát hành (không cần tiền tố v, ví dụ: 0.3.0)"
         required: false
-        default: "0.1.0"
+        default: "0.3.0"
         type: string
 
 permissions: {}
@@ -38,12 +38,14 @@ jobs:
       - name: Run internal self-test
         run: python -m app.selftest
 
-  release-bundle:
-    name: Build & Publish SHA-256 Verified Bundle
+  build-windows-agent:
+    name: Build Windows Agent (amd64 & arm64)
     needs: test
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      built: ${{ steps.check_agent.outputs.exists }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -58,7 +60,147 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
           else
-            RAW="${INPUT_VERSION:-0.1.0}"
+            RAW="${INPUT_VERSION:-0.3.0}"
+            VERSION="${RAW#v}"
+          fi
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'
+          if ! [[ "${VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "::error::Invalid semantic version: '${VERSION}'" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check Windows Agent Go module
+        id: check_agent
+        run: |
+          if [ -f "agents/windows-agent/go.mod" ]; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Setup Go
+        if: steps.check_agent.outputs.exists == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agents/windows-agent/go.mod
+          cache-dependency-path: agents/windows-agent/go.sum
+
+      - name: Vet, race-test & cross-build Windows Agent
+        if: steps.check_agent.outputs.exists == 'true'
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p agent-dist
+          (
+            cd agents/windows-agent
+            go vet ./...
+            go test -race -v ./...
+            GOOS=windows go vet ./...
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${APP_VERSION}" -o "${GITHUB_WORKSPACE}/agent-dist/fmp-agent-windows-amd64.exe" ./cmd/fmp-agent
+            CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${APP_VERSION}" -o "${GITHUB_WORKSPACE}/agent-dist/fmp-agent-windows-arm64.exe" ./cmd/fmp-agent
+            cp packaging/install-windows-agent.ps1 "${GITHUB_WORKSPACE}/agent-dist/install-windows-agent.ps1"
+          )
+          ls -lh agent-dist/
+
+      - name: Upload Windows Agent artifact
+        if: steps.check_agent.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-agent-dist
+          path: agent-dist/
+          retention-days: 1
+
+  build-portal-bundle:
+    name: Build Portal OTA Bundle
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${EVENT_NAME}" = "push" ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            RAW="${INPUT_VERSION:-0.3.0}"
+            VERSION="${RAW#v}"
+          fi
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'
+          if ! [[ "${VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "::error::Invalid semantic version: '${VERSION}'" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Stamp version & package Portal bundle
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          v = os.environ["APP_VERSION"]
+          Path("app/__init__.py").write_text(
+              f'# SPDX-License-Identifier: AGPL-3.0-or-later\n"""Family MCP Portal — Modular Monolith."""\n__version__ = {v!r}\n',
+              encoding="utf-8",
+          )
+          PY
+          if [ -e app/dev-notes ]; then
+            echo "::error::dev-notes must never be packaged in release bundle" >&2
+            exit 1
+          fi
+          FILE_COUNT=$(find app -type f ! -path '*/__pycache__/*' ! -name '*.pyc' | wc -l | tr -d '[:space:]')
+          if [ "${FILE_COUNT}" -ge 500 ]; then
+            echo "::error::app/ file count (${FILE_COUNT}) exceeds MAX_TAR_FILES (500)" >&2
+            exit 1
+          fi
+          mkdir -p portal-dist
+          tar --exclude='__pycache__' --exclude='*.pyc' --exclude='dev-notes' -czf portal-dist/family-mcp-portal-bundle.tar.gz app
+          if tar -tzf portal-dist/family-mcp-portal-bundle.tar.gz | grep -E '(^|/)dev-notes(/|$)'; then
+            echo "::error::dev-notes detected inside portal tarball!" >&2
+            exit 1
+          fi
+          ls -lh portal-dist/
+
+      - name: Upload Portal bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: portal-bundle-dist
+          path: portal-dist/family-mcp-portal-bundle.tar.gz
+          retention-days: 1
+
+  release-bundle:
+    name: Verify & Publish Unified SHA-256 Release
+    needs:
+      - build-portal-bundle
+      - build-windows-agent
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${EVENT_NAME}" = "push" ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            RAW="${INPUT_VERSION:-0.3.0}"
             VERSION="${RAW#v}"
           fi
           SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'
@@ -70,23 +212,43 @@ jobs:
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
-      - name: Package bundle & SHA256SUMS
-        env:
-          APP_VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
+      - name: Download Portal bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: portal-bundle-dist
+          path: dist
 
-          v = os.environ["APP_VERSION"]
-          Path("app/__init__.py").write_text(
-              f'# SPDX-License-Identifier: AGPL-3.0-or-later\n"""Family MCP Portal — Modular Monolith."""\n__version__ = {v!r}\n',
-              encoding="utf-8",
+      - name: Download Windows Agent artifact
+        if: needs.build-windows-agent.outputs.built == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-agent-dist
+          path: dist
+
+      - name: Generate unified SHA256SUMS & self-verify
+        run: |
+          set -euo pipefail
+          test -s dist/family-mcp-portal-bundle.tar.gz
+          if tar -tzf dist/family-mcp-portal-bundle.tar.gz | grep -E '(^|/)dev-notes(/|$)'; then
+            echo "::error::dev-notes detected inside portal bundle!" >&2
+            exit 1
+          fi
+          (
+            cd dist
+            rm -f SHA256SUMS
+            FILES=()
+            for f in \
+              family-mcp-portal-bundle.tar.gz \
+              fmp-agent-windows-amd64.exe \
+              fmp-agent-windows-arm64.exe \
+              install-windows-agent.ps1; do
+              if [ -f "${f}" ]; then
+                FILES+=("${f}")
+              fi
+            done
+            sha256sum "${FILES[@]}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
           )
-          PY
-          mkdir -p dist
-          tar --exclude='__pycache__' --exclude='*.pyc' -czf dist/family-mcp-portal-bundle.tar.gz app
-          (cd dist && sha256sum family-mcp-portal-bundle.tar.gz > SHA256SUMS)
           ls -lh dist/
           cat dist/SHA256SUMS
 
@@ -98,6 +260,9 @@ jobs:
           generate_release_notes: true
           files: |
             dist/family-mcp-portal-bundle.tar.gz
+            dist/fmp-agent-windows-amd64.exe
+            dist/fmp-agent-windows-arm64.exe
+            dist/install-windows-agent.ps1
             dist/SHA256SUMS
 
   docker-image:
@@ -122,7 +287,7 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
           else
-            RAW="${INPUT_VERSION:-0.1.0}"
+            RAW="${INPUT_VERSION:-0.3.0}"
             VERSION="${RAW#v}"
           fi
           SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'

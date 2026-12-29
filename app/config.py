@@ -71,6 +71,7 @@ class Settings:
     adguard_url: str = ""
     adguard_username: str = ""
     adguard_password: str = ""
+    adguard_doh_url: str = ""
     telegram_bot_token: str = ""
     telegram_allowed_chat_ids: tuple[int, ...] = ()
     adb_enabled: bool = True
@@ -113,6 +114,7 @@ def load_settings() -> Settings:
         adguard_url=os.environ.get("ADGUARD_URL", "").strip().rstrip("/"),
         adguard_username=os.environ.get("ADGUARD_USERNAME", "").strip(),
         adguard_password=os.environ.get("ADGUARD_PASSWORD", "").strip(),
+        adguard_doh_url=os.environ.get("ADGUARD_DOH_URL", "").strip().rstrip("/"),
         telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_allowed_chat_ids=_parse_int_tuple(
             os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS"),

@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+jobs:
+  test-backend:
+    name: Backend Test, Self-Test & Bundle Guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Check Python bytecode compilation
+        run: find app tests -name '*.py' -print0 | xargs -0 python -m py_compile
+
+      - name: Run pytest suite
+        run: pytest -v
+
+      - name: Run internal self-test
+        run: python -m app.selftest
+
+      - name: Verify app/ bundle file ceiling (< 500 MAX_TAR_FILES)
+        run: |
+          set -euo pipefail
+          if [ -e app/dev-notes ]; then
+            echo "::error::dev-notes must never exist inside app/" >&2
+            exit 1
+          fi
+          FILE_COUNT=$(find app -type f ! -path '*/__pycache__/*' ! -name '*.pyc' | wc -l | tr -d '[:space:]')
+          echo "app/ regular file count: ${FILE_COUNT} (MAX_TAR_FILES=500)"
+          if [ "${FILE_COUNT}" -ge 500 ]; then
+            echo "::error::app/ file count (${FILE_COUNT}) exceeds MAX_TAR_FILES (500)" >&2
+            exit 1
+          fi
+
+  test-windows-agent:
+    name: Windows Agent Go Vet, Race Tests & Cross-Build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: agents/windows-agent
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agents/windows-agent/go.mod
+          cache-dependency-path: agents/windows-agent/go.sum
+
+      - name: Run go vet (Linux host)
+        run: go vet ./...
+
+      - name: Run go test with race detector (includes Golden Vectors)
+        run: go test -race -v ./...
+
+      - name: Run go vet (Windows target)
+        run: GOOS=windows go vet ./...
+
+      - name: Cross-build Windows binaries (amd64 & arm64)
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/fmp-agent-windows-amd64.exe ./cmd/fmp-agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/fmp-agent-windows-arm64.exe ./cmd/fmp-agent
+          test -s /tmp/fmp-agent-windows-amd64.exe
+          test -s /tmp/fmp-agent-windows-arm64.exe
+          ls -lh /tmp/fmp-agent-windows-*.exe

@@ -11,7 +11,9 @@ from typing import Any
 from app.config import Settings
 from app.core.vietnamese import remove_diacritics
 from app.db import Database, utc_now_iso
+from app.gateways.agent_wss import AGENT_PROTOCOL_VERSION, AgentWssHub
 from app.parental.adapters.adb_tv import AdbTvAdapter
+from app.parental.adapters.agent_push import AgentPushAdapter
 from app.parental.adapters.adguard import AdGuardHomeAdapter
 from app.parental.models import (
     DEFAULT_TV_ENTERTAINMENT_PACKAGES,
@@ -48,6 +50,7 @@ class ParentalService:
         adguard: AdGuardHomeAdapter | None = None,
         adb: AdbTvAdapter | None = None,
         telegram: TelegramParentBot | None = None,
+        agent_hub: AgentWssHub | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
@@ -56,6 +59,9 @@ class ParentalService:
         self.adb = adb or AdbTvAdapter(settings=settings)
         self.telegram = telegram or TelegramParentBot(settings=settings, db=db)
         self.telegram.bind_service(self)
+        self.agent_hub = agent_hub or AgentWssHub()
+        self.agent_hub.bind_service(self)
+        self.agent_push = AgentPushAdapter(self.agent_hub)
 
         # SEC-19: Dual-threshold rate limiters for PIN/TOTP (3 fails -> 5m; 5 fails -> 30m)
         self._pin_short_limiter = AuthRateLimiter(max_failures=3, window_seconds=900, lockout_seconds=300)
@@ -212,6 +218,20 @@ class ParentalService:
             return False, "Nhập sai mã xác thực quá số lần cho phép — đã tạm khóa và báo Telegram ba mẹ."
         return False, "Mã xác thực phụ huynh không đúng."
 
+    def _resolve_child_policy_version(self, child_id: str) -> int:
+        child = self.store.get_child(child_id)
+        if not child or not child.get("active_policy_id"):
+            return 1
+        pol = self.store.get_policy(child["active_policy_id"])
+        return int(pol["version"]) if pol else 1
+
+    async def revoke_endpoint_token(self, endpoint_id: str) -> bool:
+        """Revoke stored agent token hash and immediately sever any live /ws/agent connection (4003)."""
+        ok = self.store.revoke_endpoint_token(endpoint_id)
+        if ok:
+            await self.agent_hub.disconnect_endpoint(endpoint_id, code=4003, reason="token_revoked")
+        return ok
+
     # ----- Quick Controls & Enforcement -----
     async def set_child_mode(
         self,
@@ -253,7 +273,10 @@ class ParentalService:
             + (f" ({duration_minutes}p)" if duration_minutes else ""),
         )
         audit_log("parental_mode_changed", child_id=child_id, mode=clean_mode or "auto", actor=actor)
-        enforced = await self.reconcile_child(child_id)
+        enforced = await self.reconcile_child(
+            child_id,
+            unlock_until_iso=until_iso if clean_mode == "free" else "",
+        )
 
         if notify_shared_undo and clean_mode in ("locked", "study", "sleep") and self.telegram.is_ready():
             await self.telegram.send_message(
@@ -284,6 +307,7 @@ class ParentalService:
         d_local = local_date_str(tz_name=self.settings.tz)
         total_bonus = self.store.add_bonus_minutes(child_id, d_local, add_min)
 
+        until_iso = ""
         if unlock_temporarily:
             until_iso = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=add_min)).isoformat(timespec="seconds")
             self.store.update_child(
@@ -302,7 +326,7 @@ class ParentalService:
             summary=f"Thưởng +{add_min} phút cho {child['display_name']} (tổng thưởng hôm nay: {total_bonus}p).",
         )
         audit_log("parental_bonus_granted", child_id=child_id, minutes=add_min, actor=actor)
-        enforced = await self.reconcile_child(child_id)
+        enforced = await self.reconcile_child(child_id, unlock_until_iso=until_iso)
         return {
             "ok": True,
             "child_id": child_id,
@@ -496,15 +520,18 @@ class ParentalService:
             )
         return {"ok": True, "request": updated, "summary_vi": summary_vi}
 
-    # ----- Reconciliation (AdGuard Home + ADB TV) -----
+    # ----- Reconciliation (AdGuard Home + ADB TV + Online Agents) -----
     async def reconcile_child(
         self,
         child_id: str,
         *,
         now_utc: dt.datetime | None = None,
         enforce_adb_actions: bool = True,
+        push_agents: bool = True,
+        unlock_until_iso: str = "",
     ) -> dict[str, Any]:
         ev = self.evaluate_child(child_id, now_utc=now_utc)
+        pol_ver = self._resolve_child_policy_version(child_id)
         endpoints = self.store.list_endpoints(child_id=child_id)
         results: list[dict[str, Any]] = []
         block_all_ids: list[str] = []
@@ -519,6 +546,13 @@ class ParentalService:
         for ep in endpoints:
             r_ag = await self.adguard.sync_endpoint(ep, ev)
             res_item: dict[str, Any] = {"endpoint_id": ep["id"], "adguard": r_ag}
+            if push_agents and self.agent_hub.is_online(ep["id"]):
+                res_item["agent"] = await self.agent_push.enforce_endpoint(
+                    ep,
+                    ev,
+                    policy_version=pol_ver,
+                    unlock_until_iso=unlock_until_iso,
+                )
             if enforce_adb_actions and ep["platform"] == "android_tv_adb" and ep.get("lan_ip"):
                 if ev.effective_mode in ("locked", "sleep", "quota_exceeded"):
                     try:
@@ -554,6 +588,7 @@ class ParentalService:
 
         for ch in children:
             ev = self.evaluate_child(ch["id"], now_utc=now_utc)
+            pol_ver = self._resolve_child_policy_version(ch["id"])
             if ev.network_action == "block_all":
                 for ep in self.store.list_endpoints(child_id=ch["id"]):
                     block_all_ids.append(ep["id"])
@@ -561,6 +596,12 @@ class ParentalService:
             for ep in self.store.list_endpoints(child_id=ch["id"]):
                 await self.adguard.sync_endpoint(ep, ev)
                 synced += 1
+                if self.agent_hub.is_online(ep["id"]):
+                    if (
+                        ev.effective_mode in ("locked", "sleep", "quota_exceeded")
+                        or int(ep.get("last_policy_version") or 0) != pol_ver
+                    ):
+                        await self.agent_push.enforce_endpoint(ep, ev, policy_version=pol_ver)
                 if ep["platform"] == "android_tv_adb" and ep.get("lan_ip") and self.adb.is_available():
                     try:
                         probe = await self.adb.probe_state(ep["lan_ip"], ep["adb_port"])
@@ -664,9 +705,12 @@ class ParentalService:
         online_endpoints = 0
         for ch in children:
             ev = self.evaluate_child(ch["id"]).to_dict()
-            eps = self.store.list_endpoints(child_id=ch["id"])
+            eps = []
+            for e in self.store.list_endpoints(child_id=ch["id"]):
+                is_ws = self.agent_hub.is_online(e["id"])
+                eps.append({**e, "ws_online": is_ws, "agent_online": is_ws})
             total_endpoints += len(eps)
-            online_endpoints += sum(1 for e in eps if e.get("last_state") == "online")
+            online_endpoints += sum(1 for e in eps if e.get("last_state") == "online" or e.get("ws_online"))
             child_cards.append({**ch, "evaluation": ev, "endpoints": eps})
 
         pending_reqs = self.store.list_time_requests(status_filter="pending", limit=50)
@@ -681,11 +725,17 @@ class ParentalService:
                 "children_count": len(children),
                 "endpoints_count": total_endpoints,
                 "endpoints_online": online_endpoints,
+                "agents_online": self.agent_hub.online_count(),
                 "pending_requests_count": len(pending_reqs),
             },
             "infrastructure": {
                 "adguard": self.adguard.public_status(),
                 "telegram": self.telegram.public_status(),
+                "agent_hub": {
+                    "online_count": self.agent_hub.online_count(),
+                    "ws_path": "/ws/agent",
+                    "protocol_version": AGENT_PROTOCOL_VERSION,
+                },
                 "adb": {
                     "enabled": bool(self.settings.adb_enabled and not self.settings.block_private_upstreams),
                     "library_available": self.adb.is_available(),

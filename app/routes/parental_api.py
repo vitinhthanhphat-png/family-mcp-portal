@@ -5,12 +5,18 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
+from app.parental.adapters.ios_profile import (
+    build_doh_server_url,
+    build_ios_mobileconfig,
+    resolve_doh_base_url,
+)
 from app.parental.models import validate_hhmm
 from app.parental.service import ParentalService
 from app.security import (
+    AuthRateLimiter,
     audit_log,
     get_client_ip,
     validate_lan_adb_target,
@@ -19,6 +25,15 @@ from app.security import (
 )
 
 router = APIRouter(prefix="/api/parental", tags=["parental_api"])
+ios_enroll_router = APIRouter(tags=["ios_enroll"])
+
+
+def _get_ios_enroll_limiter(request: Request) -> AuthRateLimiter:
+    limiter = getattr(request.app.state, "ios_enroll_limiter", None)
+    if not isinstance(limiter, AuthRateLimiter):
+        limiter = AuthRateLimiter(max_failures=15, window_seconds=900, lockout_seconds=900)
+        request.app.state.ios_enroll_limiter = limiter
+    return limiter
 
 
 def _svc(request: Request) -> ParentalService:
@@ -119,10 +134,23 @@ class RequestDecideBody(BaseModel):
     approved_minutes: int | None = Field(default=None, ge=0, le=180)
 
 
+class AgentCommandBody(BaseModel):
+    action: str = Field(..., min_length=1, max_length=32)  # lock_now | unlock_until | kill_app | toast | sync_policy
+    params: dict[str, Any] = Field(default_factory=dict)
+    ttl_seconds: int = Field(default=120, ge=10, le=600)
+    title: str | None = Field(default=None, max_length=120)
+    body: str | None = Field(default=None, max_length=300)
+    message: str | None = Field(default=None, max_length=300)
+    reason: str | None = Field(default=None, max_length=200)
+    minutes: int | None = Field(default=None, ge=1, le=240)
+    targets: list[str] | None = Field(default=None, max_length=50)
+
+
 class AdGuardSettingsBody(BaseModel):
     url: str = Field(default="", max_length=256)
     username: str = Field(default="", max_length=80)
     password: str | None = Field(default=None, max_length=128)
+    doh_url: str | None = Field(default=None, max_length=256)
 
 
 class TelegramSettingsBody(BaseModel):
@@ -304,6 +332,7 @@ async def api_delete_endpoint(endpoint_id: str, request: Request) -> dict[str, A
     ok = svc.store.delete_endpoint(endpoint_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị.")
+    await svc.agent_hub.disconnect_endpoint(endpoint_id, code=4003, reason="endpoint_deleted")
     audit_log("parental_endpoint_deleted", endpoint_id=endpoint_id, ip=get_client_ip(request, request.app.state.settings))
     return {"ok": True}
 
@@ -334,10 +363,118 @@ async def api_endpoint_pair_code(endpoint_id: str, request: Request) -> dict[str
 @router.post("/endpoints/{endpoint_id}/revoke-token")
 async def api_endpoint_revoke_token(endpoint_id: str, request: Request) -> dict[str, Any]:
     svc = _guard_write(request)
-    if not svc.store.revoke_endpoint_token(endpoint_id):
+    if not await svc.revoke_endpoint_token(endpoint_id):
         raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị.")
     audit_log("parental_endpoint_token_revoked", endpoint_id=endpoint_id, ip=get_client_ip(request, request.app.state.settings))
     return {"ok": True}
+
+
+@router.post("/endpoints/{endpoint_id}/command")
+async def api_endpoint_command(endpoint_id: str, body: AgentCommandBody, request: Request) -> dict[str, Any]:
+    svc = _guard_write(request)
+    ep = svc.store.get_endpoint(endpoint_id)
+    if not ep:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị.")
+    pol_ver = svc._resolve_child_policy_version(ep["child_id"])
+    merged_params = dict(body.params or {})
+    if body.title is not None and "title" not in merged_params:
+        merged_params["title"] = body.title
+    if body.body is not None and "body" not in merged_params:
+        merged_params["body"] = body.body
+    if body.message is not None and "body" not in merged_params:
+        merged_params["body"] = body.message
+    if body.reason is not None and "reason" not in merged_params:
+        merged_params["reason"] = body.reason
+    if body.minutes is not None and "minutes" not in merged_params:
+        merged_params["minutes"] = body.minutes
+    if body.targets is not None and "targets" not in merged_params:
+        merged_params["targets"] = body.targets
+    try:
+        res = await svc.agent_push.send_command(
+            endpoint_id,
+            action=body.action,
+            params=merged_params,
+            policy_version=pol_ver,
+            ttl_seconds=body.ttl_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    svc.store.log_event(
+        child_id=ep["child_id"],
+        endpoint_id=endpoint_id,
+        event_type="agent_command_sent",
+        severity="info",
+        actor="portal",
+        summary=f"Gửi lệnh {body.action} tới '{ep['name']}' (online={bool(res.get('online'))}).",
+        meta={"cmd_id": res.get("cmd_id", ""), "action": body.action, "delivered": bool(res.get("delivered"))},
+    )
+    audit_log(
+        "parental_agent_command",
+        endpoint_id=endpoint_id,
+        action=body.action,
+        online=bool(res.get("online")),
+        ip=get_client_ip(request, request.app.state.settings),
+    )
+    return res
+
+
+@router.get("/endpoints/{endpoint_id}/ios-profile")
+async def api_endpoint_ios_profile(endpoint_id: str, request: Request) -> Response:
+    svc = _guard_read(request)
+    ep = svc.store.ensure_ios_doh_client_id(endpoint_id)
+    if not ep:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị.")
+    ch = svc.store.get_child(ep["child_id"])
+    try:
+        doh_base = resolve_doh_base_url(request.app.state.settings, svc.db)
+        xml_bytes, filename = build_ios_mobileconfig(
+            ep,
+            ch["display_name"] if ch else "Bé",
+            doh_base,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(
+        content=xml_bytes,
+        media_type="application/x-apple-aspen-config",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/endpoints/{endpoint_id}/ios-enroll-link")
+async def api_endpoint_ios_enroll_link(endpoint_id: str, request: Request) -> dict[str, Any]:
+    svc = _guard_write(request)
+    settings = request.app.state.settings
+    ep = svc.store.ensure_ios_doh_client_id(endpoint_id)
+    if not ep:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị.")
+    try:
+        doh_base = resolve_doh_base_url(settings, svc.db)
+        doh_url = build_doh_server_url(doh_base, ep["adguard_client_id"])
+        tok_info = svc.store.create_ios_enroll_token(endpoint_id, ttl_seconds=300, max_downloads=2)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await svc.reconcile_child(ep["child_id"], enforce_adb_actions=False, push_agents=False)
+    base_url = settings.public_base_url.strip().rstrip("/") or str(request.base_url).rstrip("/")
+    enroll_url = f"{base_url}/enroll/ios/{tok_info['token']}.mobileconfig"
+    audit_log(
+        "parental_ios_enroll_link_created",
+        endpoint_id=endpoint_id,
+        ip=get_client_ip(request, settings),
+    )
+    return {
+        "ok": True,
+        "enroll_url": enroll_url,
+        "doh_url": doh_url,
+        "doh_client_id": ep["adguard_client_id"],
+        "expires_at": tok_info["expires_at"],
+        "ttl_seconds": tok_info["ttl_seconds"],
+    }
 
 
 # ----- Policies & Schedules -----
@@ -396,6 +533,9 @@ async def api_update_policy(policy_id: str, body: PolicyBody, request: Request) 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not pol:
         raise HTTPException(status_code=404, detail="Không tìm thấy chính sách.")
+    for ch in svc.store.list_children():
+        if ch.get("active_policy_id") == policy_id:
+            await svc.reconcile_child(ch["id"], enforce_adb_actions=False, push_agents=True)
     audit_log("parental_policy_updated", policy_id=policy_id, ip=get_client_ip(request, request.app.state.settings))
     return {"policy": pol}
 
@@ -464,9 +604,23 @@ async def api_adguard_test(request: Request) -> dict[str, Any]:
 async def api_save_adguard_settings(body: AdGuardSettingsBody, request: Request) -> dict[str, Any]:
     svc = _guard_write(request)
     if svc.adguard.is_env_locked():
+        # Allow saving doh_url alone when ADGUARD_URL is ENV-locked but ADGUARD_DOH_URL is not
+        if (
+            body.doh_url is not None
+            and not svc.adguard.is_doh_env_locked()
+            and not body.url.strip()
+            and not body.username.strip()
+            and body.password is None
+        ):
+            try:
+                st = svc.adguard.save_doh_url(body.doh_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            audit_log("parental_adguard_doh_updated", ip=get_client_ip(request, request.app.state.settings))
+            return {"ok": True, "adguard": st}
         raise HTTPException(status_code=400, detail="ADGUARD_URL đang được khóa qua biến môi trường (ENV).")
     try:
-        st = svc.adguard.save_db_config(body.url, body.username, body.password)
+        st = svc.adguard.save_db_config(body.url, body.username, body.password, doh_url=body.doh_url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit_log("parental_adguard_updated", mode=st["mode"], ip=get_client_ip(request, request.app.state.settings))
@@ -510,3 +664,47 @@ async def api_save_pin_settings(body: PinSettingsBody, request: Request) -> dict
 async def api_rotate_totp(request: Request) -> dict[str, Any]:
     svc = _guard_write(request)
     return {"ok": True, **svc.setup_parent_totp()}
+
+
+# ----- Public One-Time iOS DoH Enrollment Download (SEC-23) -----
+@ios_enroll_router.get("/enroll/ios/{raw_token}.mobileconfig")
+async def public_ios_enroll_download(raw_token: str, request: Request) -> Response:
+    settings = request.app.state.settings
+    client_ip = get_client_ip(request, settings)
+    limiter = _get_ios_enroll_limiter(request)
+    rate_key = f"ios_enroll:{client_ip}"
+    limiter.assert_not_locked(rate_key)
+
+    svc = _svc(request)
+    ep = svc.store.consume_ios_enroll_token(raw_token)
+    if ep is None:
+        lock_secs = limiter.record_failure(rate_key)
+        audit_log("ios_enroll_invalid_token", ip=client_ip, locked=bool(lock_secs))
+        raise HTTPException(
+            status_code=404,
+            detail="Liên kết cài đặt iOS không hợp lệ, đã hết hạn hoặc đã dùng hết lượt tải.",
+        )
+
+    limiter.reset(rate_key)
+    ep = svc.store.ensure_ios_doh_client_id(ep["id"]) or ep
+    ch = svc.store.get_child(ep["child_id"])
+    try:
+        doh_base = resolve_doh_base_url(settings, svc.db)
+        xml_bytes, filename = build_ios_mobileconfig(
+            ep,
+            ch["display_name"] if ch else "Bé",
+            doh_base,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Không thể khởi tạo cấu hình DoH iOS.") from exc
+
+    audit_log("ios_enroll_downloaded", endpoint_id=ep["id"], ip=client_ip)
+    return Response(
+        content=xml_bytes,
+        media_type="application/x-apple-aspen-config",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )

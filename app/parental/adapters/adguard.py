@@ -105,11 +105,54 @@ class AdGuardHomeAdapter:
     def is_env_locked(self) -> bool:
         return bool(self.settings.adguard_url.strip())
 
-    def save_db_config(self, url: str, username: str, password: str | None) -> dict[str, Any]:
+    def is_doh_env_locked(self) -> bool:
+        return bool(self.settings.adguard_doh_url.strip())
+
+    def get_doh_url(self) -> tuple[str, bool]:
+        """Resolve (doh_url, env_locked) preferring ADGUARD_DOH_URL ENV over SQLite setting."""
+        env_doh = self.settings.adguard_doh_url.strip().rstrip("/")
+        if env_doh:
+            return env_doh, True
+        db_doh = self.db.get_setting("parental_adguard_doh_url", "").strip().rstrip("/")
+        return db_doh, False
+
+    def validate_doh_url(self, doh_url: str) -> str:
+        """Strictly require HTTPS DoH endpoint URL (SEC-20 / SEC-23)."""
+        return validate_outbound_url(
+            doh_url,
+            allowed_schemes=("https",),
+            require_tls_public=True,
+            block_private=self.settings.block_private_upstreams,
+        ).rstrip("/")
+
+    def save_doh_url(self, doh_url: str) -> dict[str, Any]:
+        """Validate & store optional HTTPS DoH URL when ADGUARD_DOH_URL ENV is not set."""
+        if self.is_doh_env_locked():
+            raise ValueError("ADGUARD_DOH_URL đang được khóa qua biến môi trường (ENV).")
+        cleaned_doh = (doh_url or "").strip().rstrip("/")
+        if cleaned_doh:
+            cleaned_doh = self.validate_doh_url(cleaned_doh)
+        self.db.set_setting("parental_adguard_doh_url", cleaned_doh)
+        return self.public_status()
+
+    def save_db_config(
+        self,
+        url: str,
+        username: str,
+        password: str | None,
+        *,
+        doh_url: str | None = None,
+    ) -> dict[str, Any]:
         """Validate & store AdGuard config in SQLite with authenticated at-rest encryption (SEC-20)."""
         cleaned_url = (url or "").strip().rstrip("/")
         if cleaned_url:
             self.validate_url(cleaned_url)
+        cleaned_doh: str | None = None
+        if doh_url is not None:
+            raw_doh = (doh_url or "").strip().rstrip("/")
+            validated_doh = self.validate_doh_url(raw_doh) if raw_doh else ""
+            if not self.is_doh_env_locked():
+                cleaned_doh = validated_doh
         self.db.set_setting("parental_adguard_url", cleaned_url)
         self.db.set_setting("parental_adguard_user", (username or "").strip()[:80])
         if password is not None:
@@ -117,6 +160,8 @@ class AdGuardHomeAdapter:
                 self.db.set_setting("parental_adguard_pass_enc", encrypt_stored_secret(self.settings, password.strip()))
             else:
                 self.db.set_setting("parental_adguard_pass_enc", "")
+        if cleaned_doh is not None:
+            self.db.set_setting("parental_adguard_doh_url", cleaned_doh)
         self._applied_client_digests.clear()
         self._applied_rules_digest = ""
         return self.public_status()
@@ -131,6 +176,7 @@ class AdGuardHomeAdapter:
 
     def public_status(self) -> dict[str, Any]:
         url, user, pwd, mode = self.get_config()
+        doh_url, doh_env_locked = self.get_doh_url()
         return {
             "configured": bool(url),
             "mode": mode,
@@ -138,6 +184,9 @@ class AdGuardHomeAdapter:
             "username": user,
             "has_password": bool(pwd),
             "env_locked": self.is_env_locked(),
+            "doh_url": redact_secrets(doh_url) if doh_url else "",
+            "doh_configured": bool(doh_url),
+            "doh_env_locked": doh_env_locked,
         }
 
     def _build_headers(self, username: str, password: str) -> dict[str, str]:

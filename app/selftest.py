@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import plistlib
 import re
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from app.core.registry import PluginRegistry
 from app.core.updater import compare_semver, parse_sha256sums, valid_github_repo
 from app.core.vietnamese import describe_vietnamese_date, solar_to_lunar
 from app.parental.adapters.adb_tv import parse_adb_probe_output
+from app.parental.adapters.ios_profile import build_ios_mobileconfig
 from app.parental.policy_engine import evaluate_child_policy
 from app.plugins import register_all_packs
 from app.plugins.pack2_study_stem import _safe_parse
@@ -112,6 +114,24 @@ def run_selftest() -> None:
     )
     if not parsed["awake"] or parsed["foreground_package"] != "com.google.android.youtube.tv":
         raise RuntimeError(f"ADB probe parser failed: {parsed!r}")
+
+    # Confirm iOS .mobileconfig generator uses plistlib and is immune to XML/Plist injection (SEC-23)
+    evil_name = "iPhone </string><key>Evil</key><true/><string>"
+    xml_bytes, ios_fname = build_ios_mobileconfig(
+        {"id": "ep_ios_selftest", "name": evil_name, "adguard_client_id": "abcd1234efgh5678"},
+        "Bé An",
+        "https://dns.example.com/dns-query",
+    )
+    parsed_plist = plistlib.loads(xml_bytes)
+    if "Evil" in parsed_plist:
+        raise RuntimeError("iOS mobileconfig XML injection detected at root level")
+    dns_items = parsed_plist.get("PayloadContent") or []
+    if len(dns_items) != 1 or "Evil" in dns_items[0]:
+        raise RuntimeError("iOS mobileconfig XML injection detected in PayloadContent")
+    if dns_items[0].get("DNSSettings", {}).get("ServerURL") != "https://dns.example.com/dns-query/abcd1234efgh5678":
+        raise RuntimeError(f"Unexpected iOS DoH ServerURL: {dns_items[0]!r}")
+    if not ios_fname.endswith(".mobileconfig") or "/" in ios_fname or "\\" in ios_fname:
+        raise RuntimeError(f"Unsafe mobileconfig filename: {ios_fname!r}")
 
     _check_web_assets()
 

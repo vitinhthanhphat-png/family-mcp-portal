@@ -149,8 +149,41 @@
         <h3 id="pc-pair-title">🔗 Mã ghép nối Agent (hết hạn sau 5 phút)</h3>
         <button type="button" id="btn-pc-pair-close" class="btn sec sm">Đóng</button>
       </div>
-      <div class="token-once-warn">⚠️ Mã dùng 1 lần (40-bit) — nhập vào Windows/Android Agent ngay!</div>
-      <div id="pc-pair-code" class="token-once-value"></div>
+      <div class="token-once-warn">⚠️ Mã dùng 1 lần (40-bit) — quét QR hoặc nhập mã vào Windows/Android Agent ngay!</div>
+      <div class="qr-row mt-8">
+        <canvas id="pc-pair-qr" class="qr-canvas" width="180" height="180"></canvas>
+        <div class="flex-1">
+          <div id="pc-pair-code" class="token-once-value mt-0"></div>
+          <div class="muted mt-8">
+            • <b>Windows Agent:</b> nhập mã 8 ký tự trên vào trình cài đặt hoặc chạy <code>fmp-agent.exe --pair &lt;MÃ&gt;</code>.<br>
+            • <b>Android / Tablet Agent:</b> mở ứng dụng và quét mã QR bên trái (Android TV nhập thủ công mã 8 ký tự).
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="pc-ios-box" class="token-once hidden" role="status" aria-live="polite">
+      <div class="row justify-between">
+        <h3 id="pc-ios-title">🍎 QR Code cài iPhone/iPad .mobileconfig DoH (hết hạn sau 5 phút)</h3>
+        <button type="button" id="btn-pc-ios-close" class="btn sec sm">Đóng</button>
+      </div>
+      <div class="token-once-warn">⚠️ Mở Camera trên iPhone/iPad của bé quét mã QR bằng Safari (tối đa 2 lượt tải trong 5 phút).</div>
+      <div class="qr-row mt-8">
+        <canvas id="pc-ios-qr" class="qr-canvas" width="200" height="200"></canvas>
+        <div class="flex-1">
+          <div id="pc-ios-enroll-url" class="token-once-value mt-0"></div>
+          <div class="row mt-8">
+            <a id="pc-ios-dl" class="btn pri sm" href="#" rel="noopener noreferrer">⬇️ Mở Safari / Tải .mobileconfig trực tiếp</a>
+            <span id="pc-ios-meta" class="muted"></span>
+          </div>
+          <ol class="ios-checklist">
+            <li><b>Bước 1:</b> Dùng Camera trên iPhone/iPad quét QR (hoặc mở link trên bằng <b>Safari</b>) → bấm <b>Cho phép (Allow)</b> để tải hồ sơ DoH.</li>
+            <li><b>Bước 2:</b> Vào <b>Cài đặt → Đã tải về hồ sơ (Profile Downloaded)</b> (hoặc <i>Cài đặt chung → VPN &amp; Quản lý thiết bị</i>) → bấm <b>Cài đặt (Install)</b>.</li>
+            <li><b>Bước 3:</b> Kiểm tra mục <b>DNS</b> đã chọn đúng hồ sơ <i>Family MCP DoH</i> — lọc nội dung &amp; khóa mạng có hiệu lực cả khi dùng <b>4G/5G</b>.</li>
+            <li><b>Bước 4 (Ghép Apple Screen Time):</b> Bật <b>Thời gian sử dụng (Screen Time)</b> kèm mật mã phụ huynh để giới hạn game offline và khóa gỡ cấu hình/ứng dụng.</li>
+          </ol>
+        </div>
+      </div>
     </div>
 
     <div class="card">
@@ -218,6 +251,8 @@
           <input id="pc-ag-user" class="flex-1" placeholder="Tên đăng nhập AdGuard">
           <input id="pc-ag-pass" type="password" class="flex-1" placeholder="Mật khẩu mới (để trống nếu giữ nguyên)">
         </div>
+        <label for="pc-ag-doh">AdGuard DoH URL cho iPhone/iPad (<code>ADGUARD_DOH_URL</code>)</label>
+        <input id="pc-ag-doh" placeholder="https://dns.nhaminh.vn/dns-query">
         <div class="row mt-10">
           <button type="button" id="btn-pc-save-ag" class="btn pri sm">Lưu AdGuard</button>
           <button type="button" id="btn-pc-test-ag" class="btn sec sm">Kiểm tra AdGuard</button>
