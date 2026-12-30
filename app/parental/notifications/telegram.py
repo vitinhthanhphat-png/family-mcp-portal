@@ -36,6 +36,7 @@ logger = logging.getLogger("family_mcp.parental.telegram")
 TELEGRAM_API_BASE = "https://api.telegram.org"
 MAX_TELEGRAM_HTTP_BYTES = 256 * 1024
 ALERT_COOLDOWN_SECONDS = 300
+MAX_ALERT_COOLDOWN_KEYS = 512
 
 
 def parse_chat_ids_text(raw: str) -> tuple[int, ...]:
@@ -260,9 +261,16 @@ class TelegramParentBot:
 
     async def send_alert(self, alert_key: str, text: str, *, bypass_cooldown: bool = False) -> bool:
         now = time.monotonic()
+        if len(self._alert_cooldowns) >= MAX_ALERT_COOLDOWN_KEYS:
+            expired = [k for k, ts in self._alert_cooldowns.items() if (now - ts) >= ALERT_COOLDOWN_SECONDS]
+            for k in expired:
+                self._alert_cooldowns.pop(k, None)
+            while len(self._alert_cooldowns) >= MAX_ALERT_COOLDOWN_KEYS:
+                oldest = min(self._alert_cooldowns, key=self._alert_cooldowns.__getitem__)
+                self._alert_cooldowns.pop(oldest, None)
         if not bypass_cooldown:
-            last = self._alert_cooldowns.get(alert_key, 0.0)
-            if (now - last) < ALERT_COOLDOWN_SECONDS:
+            last = self._alert_cooldowns.get(alert_key)
+            if last is not None and (now - last) < ALERT_COOLDOWN_SECONDS:
                 return False
         self._alert_cooldowns[alert_key] = now
         sent = await self.send_message(text)
@@ -319,27 +327,30 @@ class TelegramParentBot:
 
         if len(parts) == 3 and parts[0] == "apr":
             req_id, choice = parts[1], parts[2]
-            if choice == "deny":
-                res = await self._service.decide_request(
-                    req_id, decision="deny", decided_by=f"telegram:{from_id}"
-                )
-            elif choice == "lockday":
-                res = await self._service.decide_request(
-                    req_id, decision="lockday", decided_by=f"telegram:{from_id}"
-                )
-            elif choice == "ok":
-                res = await self._service.decide_request(
-                    req_id, decision="approve", decided_by=f"telegram:{from_id}"
-                )
-            elif choice.isdigit():
-                res = await self._service.decide_request(
-                    req_id,
-                    decision="approve",
-                    approved_minutes=int(choice),
-                    decided_by=f"telegram:{from_id}",
-                )
-            else:
-                res = {"ok": False, "detail": "Hành động không hợp lệ."}
+            try:
+                if choice == "deny":
+                    res = await self._service.decide_request(
+                        req_id, decision="deny", decided_by=f"telegram:{from_id}"
+                    )
+                elif choice == "lockday":
+                    res = await self._service.decide_request(
+                        req_id, decision="lockday", decided_by=f"telegram:{from_id}"
+                    )
+                elif choice == "ok":
+                    res = await self._service.decide_request(
+                        req_id, decision="approve", decided_by=f"telegram:{from_id}"
+                    )
+                elif choice.isdigit():
+                    res = await self._service.decide_request(
+                        req_id,
+                        decision="approve",
+                        approved_minutes=int(choice),
+                        decided_by=f"telegram:{from_id}",
+                    )
+                else:
+                    res = {"ok": False, "detail": "Hành động không hợp lệ."}
+            except ValueError as exc:
+                res = {"ok": False, "detail": str(exc)}
 
             answer_txt = res.get("summary_vi") or res.get("detail") or "Đã xử lý."
             if cb_id:
@@ -349,9 +360,13 @@ class TelegramParentBot:
             return {"handled": True, "authorized": True, "result": res}
 
         if len(parts) == 2 and parts[0] == "undo":
-            child_id = parts[1]
-            res = await self._service.set_child_mode(child_id, mode="", actor=f"telegram:{from_id}")
-            summary = f"↩️ Đã hoàn tác trạng thái khóa cho hồ sơ {res.get('child_name', child_id)}."
+            undo_id = parts[1]
+            try:
+                res = await self._service.apply_undo_token(undo_id, actor=f"telegram:{from_id}")
+                summary = f"↩️ Đã hoàn tác trạng thái trước đó cho hồ sơ {res.get('child_name', '')}."
+            except ValueError as exc:
+                res = {"ok": False, "detail": str(exc)}
+                summary = f"⚠️ {exc}"
             if cb_id:
                 await self._api_call("answerCallbackQuery", {"callback_query_id": cb_id, "text": summary[:180]})
             if msg_id:

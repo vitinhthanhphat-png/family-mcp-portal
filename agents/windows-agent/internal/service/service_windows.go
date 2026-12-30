@@ -24,6 +24,7 @@ import (
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/config"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/ipc"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/protocol"
+	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/storage"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/winapi"
 )
 
@@ -70,6 +71,13 @@ type windowsServiceHandler struct {
 func (h *windowsServiceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange
 	changes <- svc.Status{State: svc.StartPending}
+
+	// CRIT-03: Lock ProgramData ACLs and re-seal credentials.dpapi strictly to NT AUTHORITY\SYSTEM
+	// user-scope DPAPI on service startup so no local standard user can ever decrypt the agent token.
+	storage.HardenDataDir(h.dataDir)
+	if err := storage.ResealCredentialsToCurrentUser(config.CredentialsPath(h.dataDir)); err != nil && !os.IsNotExist(err) {
+		log.Printf("[storage] reseal credentials to SYSTEM user scope failed: %v", err)
+	}
 
 	rt, err := NewRuntime(h.dataDir, h.version)
 	if err != nil {
@@ -133,13 +141,36 @@ func (h *windowsServiceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, 
 
 func serveNamedPipeLoop(ctx context.Context, rt *Runtime) {
 	verify := ipc.DefaultPeerVerifier()
+	pipeName := config.DefaultPipeName
+
+	// CRIT-02: Create persistent FILE_FLAG_FIRST_PIPE_INSTANCE (max=1) pipe server ONCE
+	// and reuse the single handle across ConnectNamedPipe/DisconnectNamedPipe cycles so
+	// there is NEVER a zero-instance gap or squatting window.
+	var srv *ipc.PipeServer
 	for ctx.Err() == nil {
-		conn, err := ipc.AcceptPipe(ctx, rt.cfg.PipeName, verify)
+		var err error
+		srv, err = ipc.NewPipeServer(pipeName, verify)
+		if err == nil {
+			break
+		}
+		log.Printf("[ipc] NewPipeServer(%s) failed: %v; retrying", pipeName, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(1 * time.Second):
+		}
+	}
+	if srv == nil {
+		return
+	}
+	defer srv.Close()
+
+	for ctx.Err() == nil {
+		conn, err := srv.Accept(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			time.Sleep(500 * time.Millisecond)
 			continue
 		}
 		rt.HandleHelperConnection(ctx, conn)
@@ -186,6 +217,11 @@ func superviseUIHelperLoop(ctx context.Context, rt *Runtime) {
 		select {
 		case <-ctx.Done():
 			_ = windows.TerminateProcess(procHandle, 0)
+			// LOW-02: Wait briefly for waiter goroutine to return from WaitForSingleObject before CloseHandle.
+			select {
+			case <-exitedCh:
+			case <-time.After(1 * time.Second):
+			}
 			_ = windows.CloseHandle(procHandle)
 			return
 		case <-exitedCh:
@@ -209,17 +245,17 @@ func superviseUIHelperLoop(ctx context.Context, rt *Runtime) {
 
 // RunUIHelper runs in Session 1+ interactive desktop context: reads foreground executable name (SEC-24)
 // and idle duration, streams telemetry to Session 0 over Named Pipe, and renders notifications.
-func RunUIHelper(dataDir string) error {
+// HIGH-09: Intentionally ignores FMP_AGENT_DATA_DIR and config.json, always dialing the hardcoded
+// DefaultPipeName with strict NT AUTHORITY\SYSTEM + same-binary server verification (CRIT-02).
+func RunUIHelper(_ string) error {
 	pipeName := config.DefaultPipeName
-	if cfg, err := config.Load(dataDir); err == nil && cfg.PipeName != "" {
-		pipeName = cfg.PipeName
-	}
+	verifyServer := ipc.DefaultServerVerifier()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	for ctx.Err() == nil {
-		conn, err := ipc.DialPipe(pipeName)
+		conn, err := ipc.DialPipe(pipeName, verifyServer)
 		if err != nil {
 			select {
 			case <-ctx.Done():

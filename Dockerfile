@@ -2,7 +2,7 @@
 # Multi-arch friendly (linux/amd64, linux/arm64) image for NAS, Raspberry Pi, Docker Desktop & VPS.
 FROM python:3.12-slim
 
-ARG APP_VERSION=0.3.0
+ARG APP_VERSION=0.3.1
 
 LABEL org.opencontainers.image.title="Family MCP Portal" \
       org.opencontainers.image.description="Self-hosted Docker Family MCP Portal for xiaozhi.me, Gemini Live, Standard MCP & TechshareVN R1 Music Server" \
@@ -30,7 +30,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY supervisor.py ./supervisor.py
 
-RUN APP_VERSION="${APP_VERSION}" python -c 'import os; from pathlib import Path; v = os.environ["APP_VERSION"]; Path("app/__init__.py").write_text(f"# SPDX-License-Identifier: AGPL-3.0-or-later\n\"\"\"Family MCP Portal — Modular Monolith.\"\"\"\n__version__ = {v!r}\n", encoding="utf-8")' \
+RUN python -c 'import os; from pathlib import Path; v = os.environ["APP_VERSION"]; Path("app/__init__.py").write_text(f"# SPDX-License-Identifier: AGPL-3.0-or-later\n\"\"\"Family MCP Portal — Modular Monolith.\"\"\"\n__version__ = {v!r}\n", encoding="utf-8")' \
     && python -m app.selftest \
     && useradd -m -u 10001 appuser \
     && mkdir -p /data \

@@ -20,7 +20,7 @@ from app.config import Settings
 from app.core.plugin_base import ToolContext
 from app.core.registry import PluginRegistry
 from app.db import Database, utc_now_iso
-from app.security import redact_secrets, validate_outbound_url
+from app.security import decrypt_or_legacy_plaintext, redact_secrets, validate_outbound_url
 
 logger = logging.getLogger("family_mcp.xiaozhi_wss")
 
@@ -96,6 +96,8 @@ async def handle_mcp_jsonrpc(
             active_member=str(device.get("active_member") or "chung"),
             device_role=str(device.get("device_role") or "shared"),
             auth_scope=str(device.get("auth_scope") or gateway),
+            memory_scope=str(device.get("memory_scope") or "all_family"),
+            memory_allowed_members=tuple(device.get("memory_allowed_members") or ()),
             parental=parental,
         )
         result = await registry.execute(
@@ -211,7 +213,10 @@ class XiaoZhiWssManager:
                 self._status[device_id] = ConnectionStatus(state="offline", updated_at=utc_now_iso())
                 return
 
-            wss_url = dev["wss_url"]
+            wss_url = decrypt_or_legacy_plaintext(self.settings, str(dev.get("wss_url") or ""))
+            if not wss_url:
+                self._status[device_id] = ConnectionStatus(state="offline", updated_at=utc_now_iso())
+                return
             try:
                 validated_url = validate_outbound_url(
                     wss_url,

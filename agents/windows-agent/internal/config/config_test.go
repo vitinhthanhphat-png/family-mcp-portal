@@ -66,6 +66,28 @@ func TestValidateWebSocketURL_RejectsQueryAndPublicPlaintext(t *testing.T) {
 	}
 }
 
+func TestValidateServerURL_RejectsQueryAndFragment_MED02(t *testing.T) {
+	rejected := []string{
+		"https://portal.example.com?foo=bar",
+		"https://portal.example.com/path?token=abc",
+		"http://192.168.1.10:8080?x=1",
+		"https://portal.example.com#section",
+		"http://127.0.0.1:8080/#frag",
+		"wss://portal.example.com/ws/agent#frag",
+	}
+	for _, raw := range rejected {
+		var err error
+		if raw[0] == 'w' {
+			_, err = ValidateWebSocketURL(raw)
+		} else {
+			_, err = ValidateServerURL(raw)
+		}
+		if !errors.Is(err, ErrInvalidURL) {
+			t.Errorf("expected ErrInvalidURL for %q, got: %v", raw, err)
+		}
+	}
+}
+
 func TestBuildWebSocketURL(t *testing.T) {
 	got, err := BuildWebSocketURL("https://portal.example.com:8443", "/ws/agent")
 	if err != nil {

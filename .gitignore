@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc
@@ -6,10 +8,16 @@ __pycache__/
 data/
 dev-notes/
 dist/
+agent-dist/
+portal-dist/
 music/
 *.db
 *.db-wal
 *.db-shm
+*.exe
+*.dpapi
+*.key
+*.pem
 .vscode/
 .idea/
 .DS_Store

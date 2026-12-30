@@ -17,7 +17,13 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from app.core.vietnamese import remove_diacritics
-from app.security import hash_device_token, make_token_preview, validate_device_role
+from app.security import (
+    hash_device_token,
+    make_token_preview,
+    validate_device_role,
+    validate_memory_allowed_members,
+    validate_memory_scope,
+)
 
 DEFAULT_PACKS = ["vietnam_life", "study_stem", "family_hub", "kids_media"]
 
@@ -175,6 +181,10 @@ class Database:
             cur.execute("ALTER TABLE devices ADD COLUMN token_preview TEXT NOT NULL DEFAULT ''")
         if "device_role" not in cols:
             cur.execute("ALTER TABLE devices ADD COLUMN device_role TEXT NOT NULL DEFAULT 'shared'")
+        if "memory_scope" not in cols:
+            cur.execute("ALTER TABLE devices ADD COLUMN memory_scope TEXT NOT NULL DEFAULT 'all_family'")
+        if "memory_allowed_members_json" not in cols:
+            cur.execute("ALTER TABLE devices ADD COLUMN memory_allowed_members_json TEXT NOT NULL DEFAULT '[]'")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_devices_token_hash ON devices(device_token_hash)")
 
         rows = cur.execute(
@@ -220,6 +230,19 @@ class Database:
         kids = bool(row["kids_mode"])
         if kids:
             role = "child"
+        raw_scope = str(row["memory_scope"]) if "memory_scope" in keys and row["memory_scope"] else "all_family"
+        try:
+            mem_scope = validate_memory_scope(raw_scope)
+        except ValueError:
+            mem_scope = "member_and_shared" if kids else "all_family"
+        if kids and mem_scope == "all_family":
+            mem_scope = "member_and_shared"
+        raw_allowed = str(row["memory_allowed_members_json"]) if "memory_allowed_members_json" in keys and row["memory_allowed_members_json"] else "[]"
+        try:
+            parsed_allowed = json.loads(raw_allowed)
+            allowed_members = list(parsed_allowed) if isinstance(parsed_allowed, list) else []
+        except (ValueError, TypeError):
+            allowed_members = []
         return {
             "id": row["id"],
             "name": row["name"],
@@ -230,6 +253,8 @@ class Database:
             "kids_mode": kids,
             "active_member": row["active_member"],
             "device_role": role,
+            "memory_scope": mem_scope,
+            "memory_allowed_members": allowed_members,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -269,6 +294,8 @@ class Database:
         kids_mode: bool = False,
         active_member: str = "chung",
         device_role: str = "shared",
+        memory_scope: str | None = None,
+        memory_allowed_members: list[str] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         dev_id = f"dev_{uuid.uuid4().hex[:10]}"
@@ -277,14 +304,21 @@ class Database:
         preview = make_token_preview(raw_token)
         packs = enabled_packs if enabled_packs is not None else list(DEFAULT_PACKS)
         role = "child" if kids_mode else validate_device_role(device_role)
+        default_scope = "member_and_shared" if kids_mode else "all_family"
+        scope = validate_memory_scope(memory_scope if memory_scope is not None else default_scope)
+        if kids_mode and scope == "all_family":
+            scope = "member_and_shared"
+        allowed = validate_memory_allowed_members(memory_allowed_members)
+        if scope == "custom" and not allowed:
+            allowed = [(active_member.strip().lower() or "chung")]
         with self._lock:
             count = self._conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
             if count >= MAX_DEVICES:
                 raise ValueError(f"Đã đạt giới hạn tối đa {MAX_DEVICES} thiết bị.")
             self._conn.execute(
                 "INSERT INTO devices(id, name, kind, wss_url, device_token, device_token_hash, token_preview, "
-                "enabled_packs_json, kids_mode, active_member, device_role, created_at, updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "enabled_packs_json, kids_mode, active_member, device_role, memory_scope, memory_allowed_members_json, "
+                "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     dev_id,
                     name.strip() or "Thiết bị mới",
@@ -297,6 +331,8 @@ class Database:
                     1 if kids_mode else 0,
                     active_member.strip() or "chung",
                     role,
+                    scope,
+                    json.dumps(allowed),
                     now,
                     now,
                 ),
@@ -337,12 +373,33 @@ class Database:
         kids_mode = bool(fields.get("kids_mode", existing["kids_mode"]))
         active_member = str(fields.get("active_member", existing["active_member"])).strip() or "chung"
         role = "child" if kids_mode else validate_device_role(str(fields.get("device_role", existing.get("device_role", "shared"))))
+        raw_scope = fields.get("memory_scope", existing.get("memory_scope", "all_family"))
+        scope = validate_memory_scope(str(raw_scope or "all_family"))
+        if kids_mode and scope == "all_family":
+            scope = "member_and_shared"
+        if "memory_allowed_members" in fields and fields["memory_allowed_members"] is not None:
+            allowed = validate_memory_allowed_members(fields["memory_allowed_members"])
+        else:
+            allowed = list(existing.get("memory_allowed_members") or [])
+        if scope == "custom" and not allowed:
+            allowed = [active_member]
         now = utc_now_iso()
         with self._lock:
             self._conn.execute(
                 "UPDATE devices SET name=?, wss_url=?, enabled_packs_json=?, kids_mode=?, "
-                "active_member=?, device_role=?, updated_at=? WHERE id=?",
-                (name, wss_url, json.dumps(list(packs)), 1 if kids_mode else 0, active_member, role, now, device_id),
+                "active_member=?, device_role=?, memory_scope=?, memory_allowed_members_json=?, updated_at=? WHERE id=?",
+                (
+                    name,
+                    wss_url,
+                    json.dumps(list(packs)),
+                    1 if kids_mode else 0,
+                    active_member,
+                    role,
+                    scope,
+                    json.dumps(allowed),
+                    now,
+                    device_id,
+                ),
             )
             self._conn.commit()
         return self.get_device(device_id)
@@ -399,14 +456,42 @@ class Database:
             "updated_at": now,
         }
 
-    def _search_memories_like_locked(self, q_norm: str, m_clean: str, limit: int) -> list[sqlite3.Row]:
-        like = f"%{_escape_like(q_norm)}%"
+    def _normalize_member_filter(
+        self,
+        member_tag: str = "",
+        allowed_members: Sequence[str] | None = None,
+    ) -> list[str] | None:
+        """
+        Compute the effective member_tag filter list (None = unrestricted all family):
+        - If allowed_members is explicitly provided (not None): filter strictly to those tags
+          (if empty sequence -> return [] so queries return 0 rows safely).
+        - Else if member_tag is non-empty: legacy convenience filter [member_tag, 'chung'].
+        - Else: None (all members).
+        """
+        if allowed_members is not None:
+            cleaned: list[str] = []
+            for m in allowed_members:
+                s = str(m or "").strip().lower()
+                if s and s not in cleaned:
+                    cleaned.append(s)
+            return cleaned
+        m_clean = (member_tag or "").strip().lower()
         if m_clean:
+            return [m_clean] if m_clean == "chung" else [m_clean, "chung"]
+        return None
+
+    def _search_memories_like_locked(
+        self, q_norm: str, tags_filter: list[str] | None, limit: int
+    ) -> list[sqlite3.Row]:
+        like = f"%{_escape_like(q_norm)}%"
+        if tags_filter is not None:
+            if not tags_filter:
+                return []
             return self._conn.execute(
                 "SELECT * FROM family_memories WHERE norm_text LIKE ? ESCAPE '\\' "
-                "AND member_tag IN (?, 'chung') "
+                "AND member_tag IN (SELECT value FROM json_each(?)) "
                 "ORDER BY updated_at DESC LIMIT ?",
-                (like, m_clean, limit),
+                (like, json.dumps(tags_filter), limit),
             ).fetchall()
         return self._conn.execute(
             "SELECT * FROM family_memories WHERE norm_text LIKE ? ESCAPE '\\' "
@@ -415,18 +500,26 @@ class Database:
         ).fetchall()
 
     def search_memories(
-        self, query: str = "", member_tag: str = "", limit: int = 12
+        self,
+        query: str = "",
+        member_tag: str = "",
+        limit: int = 12,
+        allowed_members: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         q_norm = remove_diacritics(query).strip()
-        m_clean = member_tag.strip().lower()
+        tags_filter = self._normalize_member_filter(member_tag=member_tag, allowed_members=allowed_members)
+        if tags_filter is not None and not tags_filter:
+            return []
         safe_limit = max(1, min(int(limit), 100))
+        tags_json = json.dumps(tags_filter) if tags_filter is not None else ""
         with self._lock:
             if not q_norm:
-                if m_clean:
+                if tags_filter is not None:
                     rows = self._conn.execute(
-                        "SELECT * FROM family_memories WHERE member_tag IN (?, 'chung') "
+                        "SELECT * FROM family_memories "
+                        "WHERE member_tag IN (SELECT value FROM json_each(?)) "
                         "ORDER BY updated_at DESC LIMIT ?",
-                        (m_clean, safe_limit),
+                        (tags_json, safe_limit),
                     ).fetchall()
                 else:
                     rows = self._conn.execute(
@@ -435,17 +528,18 @@ class Database:
             else:
                 tokens = [t for t in _FTS_TOKEN_RE.findall(q_norm) if len(t) >= 2]
                 if not tokens:
-                    rows = self._search_memories_like_locked(q_norm, m_clean, safe_limit)
+                    rows = self._search_memories_like_locked(q_norm, tags_filter, safe_limit)
                 else:
                     fts_query = " OR ".join(f'"{t}"*' for t in tokens[:8])
                     try:
-                        if m_clean:
+                        if tags_filter is not None:
                             rows = self._conn.execute(
                                 "SELECT m.* FROM family_memories m "
                                 "JOIN family_memories_fts f ON m.id = f.memory_id "
-                                "WHERE family_memories_fts MATCH ? AND m.member_tag IN (?, 'chung') "
+                                "WHERE family_memories_fts MATCH ? "
+                                "AND m.member_tag IN (SELECT value FROM json_each(?)) "
                                 "ORDER BY bm25(family_memories_fts), m.updated_at DESC LIMIT ?",
-                                (fts_query, m_clean, safe_limit),
+                                (fts_query, tags_json, safe_limit),
                             ).fetchall()
                         else:
                             rows = self._conn.execute(
@@ -456,15 +550,51 @@ class Database:
                                 (fts_query, safe_limit),
                             ).fetchall()
                     except sqlite3.OperationalError:
-                        rows = self._search_memories_like_locked(q_norm, m_clean, safe_limit)
+                        rows = self._search_memories_like_locked(q_norm, tags_filter, safe_limit)
             return [dict(r) for r in rows]
 
-    def delete_memory(self, memory_id: str) -> bool:
+    def delete_memory(self, memory_id: str, allowed_members: Sequence[str] | None = None) -> bool:
         with self._lock:
-            cur = self._conn.execute("DELETE FROM family_memories WHERE id=?", (memory_id,))
-            self._conn.execute("DELETE FROM family_memories_fts WHERE memory_id=?", (memory_id,))
+            if allowed_members is not None:
+                members = [str(m).strip().lower() for m in allowed_members if str(m).strip()]
+                if not members:
+                    return False
+                cur = self._conn.execute(
+                    "DELETE FROM family_memories WHERE id=? AND member_tag IN (SELECT value FROM json_each(?))",
+                    (memory_id, json.dumps(members)),
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM family_memories WHERE id=?", (memory_id,))
+            if cur.rowcount > 0:
+                self._conn.execute("DELETE FROM family_memories_fts WHERE memory_id=?", (memory_id,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    def list_known_member_tags(self) -> list[str]:
+        """Return ordered deduplicated member_tags from defaults, memories, reminders, devices & child_profiles."""
+        ordered: list[str] = ["chung", "ba", "me", "ong_ba", "be"]
+        seen = set(ordered)
+        with self._lock:
+            for query_sql in (
+                "SELECT DISTINCT member_tag FROM family_memories",
+                "SELECT DISTINCT member_tag FROM family_reminders",
+                "SELECT DISTINCT active_member FROM devices",
+            ):
+                for row in self._conn.execute(query_sql).fetchall():
+                    tag = str(row[0] or "").strip().lower()
+                    if tag and tag not in seen:
+                        seen.add(tag)
+                        ordered.append(tag)
+            has_children_tbl = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='child_profiles'"
+            ).fetchone()
+            if has_children_tbl:
+                for row in self._conn.execute("SELECT slug FROM child_profiles ORDER BY created_at ASC").fetchall():
+                    tag = str(row[0] or "").strip().lower()
+                    if tag and tag not in seen:
+                        seen.add(tag)
+                        ordered.append(tag)
+        return ordered
 
     # ----- Reminders -----
     def add_reminder(self, title: str, due_text: str = "", member_tag: str = "chung", repeat_rule: str = "") -> dict[str, Any]:
@@ -491,18 +621,38 @@ class Database:
             "created_at": now,
         }
 
-    def list_reminders(self, include_done: bool = False, member_tag: str = "") -> list[dict[str, Any]]:
-        m = member_tag.strip().lower()
+    def list_reminders(
+        self,
+        include_done: bool = False,
+        member_tag: str = "",
+        allowed_members: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        tags_filter = self._normalize_member_filter(member_tag=member_tag, allowed_members=allowed_members)
+        if tags_filter is not None and not tags_filter:
+            return []
         with self._lock:
-            sql = "SELECT * FROM family_reminders WHERE 1=1"
-            params: list[Any] = []
-            if not include_done:
-                sql += " AND done=0"
-            if m:
-                sql += " AND member_tag IN (?, 'chung')"
-                params.append(m)
-            sql += " ORDER BY done ASC, created_at DESC LIMIT 40"
-            rows = self._conn.execute(sql, params).fetchall()
+            if include_done:
+                if tags_filter is not None:
+                    rows = self._conn.execute(
+                        "SELECT * FROM family_reminders WHERE member_tag IN (SELECT value FROM json_each(?)) "
+                        "ORDER BY done ASC, created_at DESC LIMIT 40",
+                        (json.dumps(tags_filter),),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM family_reminders ORDER BY done ASC, created_at DESC LIMIT 40"
+                    ).fetchall()
+            else:
+                if tags_filter is not None:
+                    rows = self._conn.execute(
+                        "SELECT * FROM family_reminders WHERE done=0 AND member_tag IN (SELECT value FROM json_each(?)) "
+                        "ORDER BY done ASC, created_at DESC LIMIT 40",
+                        (json.dumps(tags_filter),),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM family_reminders WHERE done=0 ORDER BY done ASC, created_at DESC LIMIT 40"
+                    ).fetchall()
             return [dict(r) | {"done": bool(r["done"])} for r in rows]
 
     def set_reminder_done(
@@ -516,10 +666,9 @@ class Database:
                 members = [str(m).strip().lower() for m in allowed_members if str(m).strip()]
                 if not members:
                     return False
-                placeholders = ",".join("?" for _ in members)
                 cur = self._conn.execute(
-                    f"UPDATE family_reminders SET done=? WHERE id=? AND member_tag IN ({placeholders})",
-                    [1 if done else 0, reminder_id, *members],
+                    "UPDATE family_reminders SET done=? WHERE id=? AND member_tag IN (SELECT value FROM json_each(?))",
+                    (1 if done else 0, reminder_id, json.dumps(members)),
                 )
             else:
                 cur = self._conn.execute(
@@ -565,14 +714,21 @@ class Database:
             return [dict(r) | {"done": bool(r["done"])} for r in rows]
 
     def mark_shopping_done(self, item_or_id: str) -> int:
-        norm = remove_diacritics(item_or_id)
+        raw = (item_or_id or "").strip()
+        if not raw:
+            return 0
+        norm = remove_diacritics(raw).strip()
         with self._lock:
-            cur = self._conn.execute("UPDATE shopping_items SET done=1 WHERE id=?", (item_or_id,))
+            cur = self._conn.execute("UPDATE shopping_items SET done=1 WHERE id=?", (raw,))
             if cur.rowcount > 0:
                 self._conn.commit()
                 return cur.rowcount
+            if len(norm) < 2:
+                return 0
             rows = self._conn.execute("SELECT id, item FROM shopping_items WHERE done=0").fetchall()
-            matched = [r["id"] for r in rows if norm and norm in remove_diacritics(r["item"])]
+            matched = [r["id"] for r in rows if norm in remove_diacritics(r["item"])]
+            if not matched or len(matched) > 5:
+                return 0
             for sid in matched:
                 self._conn.execute("UPDATE shopping_items SET done=1 WHERE id=?", (sid,))
             self._conn.commit()

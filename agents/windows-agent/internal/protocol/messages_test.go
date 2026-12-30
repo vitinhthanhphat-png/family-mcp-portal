@@ -237,3 +237,99 @@ func TestPythonAgentWssWireParity(t *testing.T) {
 		t.Fatalf("usage_ack python parity mismatch: %+v", ack)
 	}
 }
+
+func TestVerifyPolicySyncWithEpoch_RejectsSameVersionReplay_MED03(t *testing.T) {
+	token := "fmp_ag_replay_test_token_123456"
+	makeSigned := func(ver int64, epoch int64) []byte {
+		body := map[string]any{
+			"policy_version":   ver,
+			"server_utc_epoch": epoch,
+			"effective_mode":   "free",
+			"date_local":       "2026-12-28",
+		}
+		raw, _ := json.Marshal(body)
+		sig, err := ComputePolicyHMAC(raw, token, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body["policy_hmac"] = sig
+		signed, _ := json.Marshal(body)
+		return signed
+	}
+
+	older := makeSigned(5, 1798468000)
+	newer := makeSigned(5, 1798468200)
+
+	// Newer epoch accepted.
+	p, err := VerifyPolicySyncWithEpoch(newer, token, 5, 1798468000)
+	if err != nil || p.ServerUTCEpoch != 1798468200 {
+		t.Fatalf("expected newer epoch accepted, got p=%+v err=%v", p, err)
+	}
+	// Equal epoch accepted (idempotent refresh).
+	if _, err := VerifyPolicySyncWithEpoch(newer, token, 5, 1798468200); err != nil {
+		t.Fatalf("expected equal epoch accepted, got %v", err)
+	}
+	// Older epoch at SAME policy_version MUST be rejected!
+	if _, err := VerifyPolicySyncWithEpoch(older, token, 5, 1798468200); !errors.Is(err, ErrPolicyReplay) {
+		t.Fatalf("expected ErrPolicyReplay for older server_utc_epoch, got %v", err)
+	}
+}
+
+func TestCommandHMACAndMaxTTLCeiling_MED03(t *testing.T) {
+	token := "fmp_ag_cmd_hmac_token_123456"
+	now := int64(1798468200)
+
+	cmdObj := map[string]any{
+		"cmd_id":            "cmd_signed_1",
+		"action":            ActionToast,
+		"policy_version":    int64(2),
+		"expires_utc_epoch": now + 120,
+		"params":            map[string]any{"title": "Thông báo", "message": "Còn 5 phút"},
+	}
+	rawUnsigned, _ := json.Marshal(cmdObj)
+	sig, err := ComputeCommandHMAC(rawUnsigned, token, false)
+	if err != nil {
+		t.Fatalf("ComputeCommandHMAC failed: %v", err)
+	}
+
+	// Unsigned (omitted cmd_hmac) remains compatible.
+	if err := VerifyCommandHMAC(rawUnsigned, token); err != nil {
+		t.Fatalf("expected omitted cmd_hmac allowed, got %v", err)
+	}
+
+	// Valid cmd_hmac passes.
+	cmdObj["cmd_hmac"] = sig
+	rawSigned, _ := json.Marshal(cmdObj)
+	if err := VerifyCommandHMAC(rawSigned, token); err != nil {
+		t.Fatalf("expected valid cmd_hmac accepted, got %v", err)
+	}
+
+	// Tampered params fails cmd_hmac verification!
+	cmdObj["params"] = map[string]any{"title": "Tampered", "message": "Evil"}
+	rawTampered, _ := json.Marshal(cmdObj)
+	if err := VerifyCommandHMAC(rawTampered, token); !errors.Is(err, ErrInvalidCommandHMAC) {
+		t.Fatalf("expected ErrInvalidCommandHMAC on tampered command, got %v", err)
+	}
+
+	// Expiry > trustedNowUTC + 600 must be rejected!
+	guard := NewCommandGuard(16)
+	err = guard.ValidateAndRecord(CommandPayload{
+		CmdID:           "cmd_far_future",
+		Action:          ActionLockNow,
+		ExpiresUTCEpoch: now + MaxCommandTTLSec + 1,
+	}, now)
+	if !errors.Is(err, ErrCommandExpiryTooFar) {
+		t.Fatalf("expected ErrCommandExpiryTooFar, got %v", err)
+	}
+}
+
+func TestTruncateUTF8_VietnameseSafe_LOW04(t *testing.T) {
+	vn := "Phụ huynh đang bật Chế độ Giờ học — tạm chặn YouTube"
+	got := TruncateUTF8(vn, 10)
+	if got != "Phụ huynh " {
+		t.Fatalf("unexpected rune-safe truncation: %q", got)
+	}
+	if len([]rune(got)) != 10 {
+		t.Fatalf("expected 10 runes, got %d", len([]rune(got)))
+	}
+}

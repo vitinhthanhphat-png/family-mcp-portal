@@ -35,6 +35,8 @@ _ANDROID_PKG_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$")
 _HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
 _SINGLE_LABEL_HOST_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 VALID_DEVICE_ROLES = frozenset({"child", "shared", "parent"})
+VALID_MEMORY_SCOPES = frozenset({"member_only", "member_and_shared", "all_family", "custom"})
+MAX_MEMORY_ALLOWED_MEMBERS = 20
 _WEAK_PINS = frozenset(
     {
         "000000", "111111", "222222", "333333", "444444",
@@ -49,8 +51,8 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(Bearer\s+)(\S+)"), r"\1***"),
     (re.compile(r"(?i)(Basic\s+)([A-Za-z0-9+/=]{6,})"), r"\1***"),
     (re.compile(r"(://)([^:/@\s]+):([^/@\s]+)(@)"), r"\1***:***\4"),
-    (re.compile(r"\bbot\d{6,15}:[A-Za-z0-9_-]{20,}\b"), "bot***"),
-    (re.compile(r"\b\d{8,15}:[A-Za-z0-9_-]{30,}\b"), "***:***"),
+    (re.compile(r"\bbot\d{6,15}:[A-Za-z0-9_-]{20,}"), "bot***"),
+    (re.compile(r"\b\d{8,15}:[A-Za-z0-9_-]{30,}"), "***:***"),
     (re.compile(r"(?i)(X-Admin-Password\s*:\s*)(\S+)"), r"\1***"),
     (re.compile(r"(?i)(X-API-Key\s*:\s*)(\S+)"), r"\1***"),
     (re.compile(r"(?i)(X-Telegram-Bot-Api-Secret-Token\s*:\s*)(\S+)"), r"\1***"),
@@ -85,6 +87,9 @@ _ALWAYS_BLOCKED_OUTBOUND_V6 = (
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fe80::/10"),       # Link-local
     ipaddress.ip_network("ff00::/8"),        # Multicast
+    ipaddress.ip_network("64:ff9b::/96"),    # NAT64 (RFC 6052)
+    ipaddress.ip_network("2002::/16"),       # 6to4 (RFC 3056)
+    ipaddress.ip_network("2001::/32"),       # Teredo (RFC 4380)
 )
 _PRIVATE_OUTBOUND_V4 = (
     ipaddress.ip_network("10.0.0.0/8"),
@@ -169,6 +174,82 @@ def validate_device_role(role: str) -> str:
     if cleaned not in VALID_DEVICE_ROLES:
         raise ValueError("Vai trò thiết bị phải là: child, shared hoặc parent.")
     return cleaned
+
+
+def validate_memory_scope(scope: str) -> str:
+    """Validate per-device memory/reminder scope (member_only | member_and_shared | all_family | custom)."""
+    cleaned = (scope or "all_family").strip().lower()
+    if cleaned not in VALID_MEMORY_SCOPES:
+        raise ValueError("Phạm vi sổ nhớ phải là: member_only, member_and_shared, all_family hoặc custom.")
+    return cleaned
+
+
+def validate_memory_allowed_members(members: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Validate and deduplicate explicit member_tag ACL list for custom memory scope."""
+    if not members:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in members:
+        if len(out) >= MAX_MEMORY_ALLOWED_MEMBERS:
+            raise ValueError(f"Danh sách thành viên được phép tối đa {MAX_MEMORY_ALLOWED_MEMBERS} mục.")
+        tag = validate_member_tag(str(raw or ""))
+        if tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+    return out
+
+
+def resolve_effective_memory_tags(
+    memory_scope: str,
+    active_member: str,
+    allowed_members: list[str] | tuple[str, ...] | None = None,
+    *,
+    kids_mode: bool = False,
+) -> tuple[str, ...] | None:
+    """
+    Single Source of Truth for per-device memory & reminder access scope:
+    - Returns None ONLY when memory_scope == 'all_family' AND not kids_mode (unrestricted read/write).
+    - Otherwise returns a non-empty tuple of allowed member_tags.
+    - SEC-08 ceiling: when kids_mode=True, NEVER escalates to all_family or adult tags;
+      at most (active_member,) for member_only or custom-without-chung, else (active_member, 'chung').
+    """
+    try:
+        active = validate_member_tag(active_member or "chung")
+    except ValueError:
+        active = "chung"
+
+    try:
+        scope = validate_memory_scope(memory_scope or "all_family")
+    except ValueError:
+        scope = "member_and_shared" if kids_mode else "all_family"
+
+    clean_custom: list[str] = []
+    for raw in allowed_members or ():
+        try:
+            tag = validate_member_tag(str(raw or ""))
+        except ValueError:
+            continue
+        if tag not in clean_custom:
+            clean_custom.append(tag)
+
+    if kids_mode:
+        if scope == "member_only":
+            return (active,)
+        if scope == "custom" and clean_custom and "chung" not in clean_custom:
+            return (active,)
+        return (active,) if active == "chung" else (active, "chung")
+
+    if scope == "all_family":
+        return None
+    if scope == "member_only":
+        return (active,)
+    if scope == "member_and_shared":
+        return (active,) if active == "chung" else (active, "chung")
+    # custom scope
+    if not clean_custom:
+        return (active,)
+    return tuple(clean_custom)
 
 
 def validate_android_package(pkg: str) -> str:
@@ -308,7 +389,7 @@ def _sha256_ctr_stream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
-def encrypt_stored_secret(settings: Settings, plaintext: str) -> str:
+def encrypt_stored_secret(settings: Settings, plaintext: str, *, aad: str = "") -> str:
     """Authenticate-encrypt a secret for SQLite storage using stdlib HMAC-SHA256 CTR + EtM (SEC-20)."""
     if not plaintext:
         return ""
@@ -317,11 +398,12 @@ def encrypt_stored_secret(settings: Settings, plaintext: str) -> str:
     pt = plaintext.encode("utf-8")
     stream = _sha256_ctr_stream(enc_key, nonce, len(pt))
     ct = bytes(a ^ b for a, b in zip(pt, stream))
-    tag = hmac.new(mac_key, b"enc_v1:" + nonce + ct, hashlib.sha256).digest()
+    aad_prefix = (aad.encode("utf-8") + b":") if aad else b""
+    tag = hmac.new(mac_key, aad_prefix + b"enc_v1:" + nonce + ct, hashlib.sha256).digest()
     return f"enc_v1${nonce.hex()}${ct.hex()}${tag.hex()}"
 
 
-def decrypt_stored_secret(settings: Settings, stored: str) -> str:
+def decrypt_stored_secret(settings: Settings, stored: str, *, aad: str = "") -> str:
     """Verify MAC and decrypt an at-rest secret stored by encrypt_stored_secret()."""
     if not stored:
         return ""
@@ -337,12 +419,23 @@ def decrypt_stored_secret(settings: Settings, stored: str) -> str:
     except ValueError:
         return ""
     enc_key, mac_key = _derive_at_rest_keys(settings)
-    expected = hmac.new(mac_key, b"enc_v1:" + nonce + ct, hashlib.sha256).digest()
+    aad_prefix = (aad.encode("utf-8") + b":") if aad else b""
+    expected = hmac.new(mac_key, aad_prefix + b"enc_v1:" + nonce + ct, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected):
         return ""
     stream = _sha256_ctr_stream(enc_key, nonce, len(ct))
     pt = bytes(a ^ b for a, b in zip(ct, stream))
     return pt.decode("utf-8", errors="strict")
+
+
+def decrypt_or_legacy_plaintext(settings: Settings, stored: str, *, aad: str = "") -> str:
+    """Transparently decrypt an enc_v1$ at-rest secret or return legacy plaintext as-is."""
+    cleaned = (stored or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("enc_v1$"):
+        return decrypt_stored_secret(settings, cleaned, aad=aad)
+    return cleaned
 
 
 def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -954,6 +1047,10 @@ def resolve_client_device(request: Request, settings: Settings, db: Database) ->
                 "enabled_packs": ["vietnam_life", "study_stem", "family_hub", "kids_media"],
                 "kids_mode": request.query_params.get("kids_mode", "").lower() in ("1", "true", "yes"),
                 "active_member": _safe_query_member(request.query_params.get("member")),
+                "memory_scope": "member_and_shared"
+                if request.query_params.get("kids_mode", "").lower() in ("1", "true", "yes")
+                else "all_family",
+                "memory_allowed_members": [],
                 "auth_scope": "global_api",
             }
 
@@ -984,5 +1081,9 @@ def resolve_client_device(request: Request, settings: Settings, db: Database) ->
         "enabled_packs": ["vietnam_life", "study_stem", "family_hub", "kids_media"],
         "kids_mode": request.query_params.get("kids_mode", "").lower() in ("1", "true", "yes"),
         "active_member": _safe_query_member(request.query_params.get("member")),
+        "memory_scope": "member_and_shared"
+        if request.query_params.get("kids_mode", "").lower() in ("1", "true", "yes")
+        else "all_family",
+        "memory_allowed_members": [],
         "auth_scope": "open_lan",
     }

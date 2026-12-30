@@ -19,6 +19,7 @@ from app.parental.adapters.ios_profile import build_ios_mobileconfig
 from app.parental.policy_engine import evaluate_child_policy
 from app.plugins import register_all_packs
 from app.plugins.pack2_study_stem import _safe_parse
+from app.security import resolve_effective_memory_tags
 
 
 def _check_web_assets() -> None:
@@ -77,11 +78,11 @@ def run_selftest() -> None:
     if not solved.get("ok") or "2" not in str(solved.get("text", "")) or "3" not in str(solved.get("text", "")):
         raise RuntimeError(f"Isolated math solver returned unexpected result: {solved!r}")
 
-    # Confirm 5 packs / 26 tools registered and Kids Mode strips Pack 5 admin tools
+    # Confirm 5 packs / 29 tools registered and Kids Mode strips Pack 5 admin tools
     reg = PluginRegistry()
     register_all_packs(reg)
-    if len(reg.list_all_tools()) < 26:
-        raise RuntimeError(f"Expected >= 26 tools, got {len(reg.list_all_tools())}")
+    if len(reg.list_all_tools()) < 29:
+        raise RuntimeError(f"Expected >= 29 tools, got {len(reg.list_all_tools())}")
     kids_names = {t.name for t in reg.get_tools_for_device(["parental_control"], kids_mode=True)}
     if "parental_control_device" in kids_names or "parental_my_time" not in kids_names:
         raise RuntimeError(f"Pack 5 Kids Mode filter mismatch: {kids_names!r}")
@@ -132,6 +133,20 @@ def run_selftest() -> None:
         raise RuntimeError(f"Unexpected iOS DoH ServerURL: {dns_items[0]!r}")
     if not ios_fname.endswith(".mobileconfig") or "/" in ios_fname or "\\" in ios_fname:
         raise RuntimeError(f"Unsafe mobileconfig filename: {ios_fname!r}")
+
+    # Confirm Per-Device Memory Scope ACL resolution & SEC-08 Kids Mode safety ceiling
+    if resolve_effective_memory_tags("all_family", "chung", [], kids_mode=False) is not None:
+        raise RuntimeError("all_family scope should resolve to unrestricted (None)")
+    if resolve_effective_memory_tags("member_only", "ba", [], kids_mode=False) != ("ba",):
+        raise RuntimeError("member_only scope resolution mismatch")
+    if resolve_effective_memory_tags("custom", "me", ["me", "be_bo", "chung"], kids_mode=False) != (
+        "me",
+        "be_bo",
+        "chung",
+    ):
+        raise RuntimeError("custom memory scope resolution mismatch")
+    if resolve_effective_memory_tags("all_family", "be_bo", ["ba"], kids_mode=True) != ("be_bo", "chung"):
+        raise RuntimeError("Kids Mode memory scope ceiling breached")
 
     _check_web_assets()
 

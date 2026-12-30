@@ -31,6 +31,11 @@ MAX_API_HTTP_BYTES = 512 * 1024
 MAX_HTML_HTTP_BYTES = 1024 * 1024
 _FIAT_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _XML_DANGEROUS_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_KIDS_BLOCKED_SEARCH_RE = re.compile(
+    r"\b(?:sex|porn|xxx|hentai|jav|nude|nsfw|18\+|khieu\s*dam|doi\s*truy|ca\s*do|danh\s*bac|co\s*bac|"
+    r"casino|ma\s*tuy|can\s*sa|tu\s*tu|tu\s*sat|chem\s*giet|bom\s*min|sung\s*dan|thuoc\s*no)\b",
+    re.IGNORECASE,
+)
 
 PACK_INFO = ToolPackInfo(
     id="vietnam_life",
@@ -259,12 +264,23 @@ async def _handle_lunar_calendar(args: dict[str, Any], _ctx: ToolContext) -> Too
     today = dt.datetime.now(tz_vn).date()
 
     if mode == "lunar_to_solar":
-        ld = int(args.get("lunar_day") or 1)
-        lm = int(args.get("lunar_month") or 1)
-        ly = int(args.get("lunar_year") or today.year)
+        try:
+            ld = int(args.get("lunar_day") or 1)
+            lm = int(args.get("lunar_month") or 1)
+            ly = int(args.get("lunar_year") or today.year)
+        except (TypeError, ValueError):
+            return ToolResult(text="Ngày/tháng/năm âm lịch phải là số nguyên hợp lệ.", ok=False)
+        if not (1900 <= ly <= 2100 and 1 <= lm <= 12 and 1 <= ld <= 30):
+            return ToolResult(
+                text="Ngày âm lịch vượt quá giới hạn hỗ trợ (năm 1900–2100, tháng 1–12, ngày 1–30).",
+                ok=False,
+            )
         is_leap = bool(args.get("is_leap", False))
-        dd, mm, yy = lunar_to_solar(ld, lm, ly, is_leap)
-        target = dt.date(yy, mm, dd)
+        try:
+            dd, mm, yy = lunar_to_solar(ld, lm, ly, is_leap)
+            target = dt.date(yy, mm, dd)
+        except ValueError:
+            return ToolResult(text="Ngày âm lịch không tồn tại (kiểm tra lại tháng nhuận hoặc số ngày).", ok=False)
         info = describe_vietnamese_date(target)
         return ToolResult(
             text=f"Ngày âm lịch {info['lunar_str']} (năm {info['year_can_chi']}) là {info['weekday']}, dương lịch {info['solar']}.",
@@ -333,9 +349,10 @@ async def _handle_vn_news(args: dict[str, Any], _ctx: ToolContext) -> ToolResult
 
 
 async def _search_google_news_rss(
-    client: httpx.AsyncClient, query: str, max_results: int
+    client: httpx.AsyncClient, query: str, max_results: int, *, safe_active: bool = False
 ) -> list[dict[str, str]]:
-    url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=vi&gl=VN&ceid=VN:vi"
+    safe_part = "&safe=active" if safe_active else ""
+    url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=vi&gl=VN&ceid=VN:vi{safe_part}"
     try:
         status_code, body, _ = await fetch_bounded_bytes(
             client,
@@ -406,18 +423,29 @@ async def _handle_web_search(args: dict[str, Any], ctx: ToolContext) -> ToolResu
     query = str(args.get("query") or "").strip()[:200]
     if not query:
         return ToolResult(text="Vui lòng nhập từ khóa cần tìm.", ok=False)
+    if ctx.kids_mode and _KIDS_BLOCKED_SEARCH_RE.search(remove_diacritics(query)):
+        return ToolResult(
+            text="Từ khóa tìm kiếm này không phù hợp trong Chế độ Trẻ em (Kids Mode).",
+            ok=False,
+        )
     max_results = max(1, min(int(args.get("max_results") or 4), 6))
     results: list[dict[str, str]] = []
 
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-        # 1. Primary: Google News RSS VN (reliable HTTP 200 real-time Vietnamese news & web topics)
-        results = await _search_google_news_rss(client, query, max_results)
-
-        # 2. Secondary: Vietnamese Wikipedia Search API (factual/encyclopedic fallback)
-        if not results:
+        if ctx.kids_mode:
+            # Kids Mode: prefer encyclopedic Wikipedia VI first, then SafeSearch-enforced Google News
             results = await _search_wikipedia_vi(client, query, max_results)
+            if not results:
+                results = await _search_google_news_rss(client, query, max_results, safe_active=True)
+        else:
+            # 1. Primary: Google News RSS VN (reliable HTTP 200 real-time Vietnamese news & web topics)
+            results = await _search_google_news_rss(client, query, max_results)
 
-        # 3. Last-resort fallback: DuckDuckGo HTML (skip silently on anti-bot HTTP 202)
+            # 2. Secondary: Vietnamese Wikipedia Search API (factual/encyclopedic fallback)
+            if not results:
+                results = await _search_wikipedia_vi(client, query, max_results)
+
+        # 3. Last-resort fallback: DuckDuckGo HTML (skip silently on anti-bot HTTP 202; strict SafeSearch in kids_mode)
         if not results:
             ddg_url = (
                 f"https://html.duckduckgo.com/html/?q={quote_plus(query)}&kl=vn-vi"
@@ -588,12 +616,23 @@ async def _handle_vn_life_utils(args: dict[str, Any], _ctx: ToolContext) -> Tool
         )
 
     if action in ("salary", "luong", "tinh_luong"):
-        gross = float(args.get("gross_vnd") or 0)
-        if gross <= 0:
-            return ToolResult(text="Vui lòng cung cấp mức lương Gross (VND), ví dụ 20000000.", ok=False)
+        try:
+            gross = float(args.get("gross_vnd") or 0)
+        except (TypeError, ValueError):
+            return ToolResult(text="Mức lương Gross không hợp lệ.", ok=False)
+        if not math.isfinite(gross) or gross <= 0 or gross > 10_000_000_000:
+            return ToolResult(
+                text="Vui lòng cung cấp mức lương Gross hữu hạn hợp lệ (tối đa 10 tỷ VND), ví dụ 20000000.",
+                ok=False,
+            )
         if gross < 1000:
             gross *= 1_000_000  # Allow shorthand like 20 (= 20 triệu)
-        deps = int(args.get("dependents") or 0)
+        if not math.isfinite(gross) or gross > 10_000_000_000:
+            return ToolResult(text="Mức lương Gross vượt quá giới hạn hợp lệ.", ok=False)
+        try:
+            deps = max(0, min(20, int(args.get("dependents") or 0)))
+        except (TypeError, ValueError):
+            deps = 0
         res = _calc_vn_net_salary(gross, deps)
         text = (
             f"Lương Gross {res['gross']:,}đ ({res['dependents']} người phụ thuộc): "
@@ -611,6 +650,168 @@ async def _handle_vn_life_utils(args: dict[str, Any], _ctx: ToolContext) -> Tool
         return ToolResult(text="\n".join(matches))
 
     return ToolResult(text="Action hỗ trợ: plate (biển số), salary (tính lương Net), traffic_fine (mức phạt GT).", ok=False)
+
+
+_NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+_ARCGIS_EXPORT_BASE = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/export"
+_MAP_QUERY_MAX_LEN = 160
+_MAP_IMG_W = 480
+_MAP_IMG_H = 236
+_MAP_TILE_PX = 256.0
+_MAP_ZOOM_DEFAULT = 15
+_MAP_ZOOM_MIN = 10
+_MAP_ZOOM_MAX = 17
+_MAP_MERCATOR_LAT_LIMIT = 85.0
+
+
+def _parse_finite_coord(value: Any, min_val: float, max_val: float) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        coord = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(coord) or not (min_val <= coord <= max_val):
+        return None
+    return coord
+
+
+def _build_arcgis_export_url(lat: float, lon: float, zoom: int) -> str:
+    n = float(1 << zoom)
+    lat_clamped = max(-_MAP_MERCATOR_LAT_LIMIT, min(_MAP_MERCATOR_LAT_LIMIT, lat))
+    lat_rad = math.radians(lat_clamped)
+    cx = (lon + 180.0) / 360.0 * n
+    cy = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n
+    half_tx = (_MAP_IMG_W / 2.0) / _MAP_TILE_PX
+    half_ty = (_MAP_IMG_H / 2.0) / _MAP_TILE_PX
+    lon_min = max(-180.0, (cx - half_tx) / n * 360.0 - 180.0)
+    lon_max = min(180.0, (cx + half_tx) / n * 360.0 - 180.0)
+    lat_max = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * max(0.0, cy - half_ty) / n))))
+    lat_min = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * min(n, cy + half_ty) / n))))
+    return (
+        f"{_ARCGIS_EXPORT_BASE}"
+        f"?bbox={lon_min:.6f},{lat_min:.6f},{lon_max:.6f},{lat_max:.6f}"
+        f"&bboxSR=4326&size={_MAP_IMG_W},{_MAP_IMG_H}&imageSR=3857&format=jpg&f=image"
+    )
+
+
+async def _handle_vn_map_search(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    raw_query = str(args.get("query") or "").strip()
+    if not raw_query:
+        return ToolResult(
+            text="Vui lòng nhập tên địa điểm hoặc địa chỉ cần tìm tại Việt Nam.",
+            ok=False,
+        )
+    city = str(args.get("city") or "").strip()
+    combined_query = f"{raw_query}, {city}" if city else raw_query
+    if len(combined_query) > _MAP_QUERY_MAX_LEN:
+        return ToolResult(
+            text=f"Truy vấn địa điểm quá dài (tối đa {_MAP_QUERY_MAX_LEN} ký tự).",
+            ok=False,
+        )
+
+    raw_zoom = args.get("zoom")
+    try:
+        zoom_val = _MAP_ZOOM_DEFAULT if raw_zoom is None or isinstance(raw_zoom, bool) else int(raw_zoom)
+    except (TypeError, ValueError):
+        zoom_val = _MAP_ZOOM_DEFAULT
+    zoom = max(_MAP_ZOOM_MIN, min(zoom_val, _MAP_ZOOM_MAX))
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            status_code, body, _ = await fetch_bounded_bytes(
+                client,
+                "GET",
+                _NOMINATIM_SEARCH_URL,
+                max_bytes=MAX_API_HTTP_BYTES,
+                params={
+                    "q": combined_query,
+                    "format": "jsonv2",
+                    "addressdetails": 1,
+                    "limit": 1,
+                    "countrycodes": "vn",
+                    "accept-language": "vi",
+                },
+                headers={"User-Agent": "family-mcp-portal/1.0 (Vietnam Life Pack)"},
+                follow_redirects=False,
+            )
+    except httpx.TimeoutException:
+        return ToolResult(
+            text="Tra cứu bản đồ bị quá thời gian chờ. Vui lòng thử lại sau.",
+            ok=False,
+        )
+    except (httpx.HTTPError, ValueError):
+        return ToolResult(
+            text="Không thể kết nối dịch vụ bản đồ lúc này. Vui lòng thử lại sau.",
+            ok=False,
+        )
+
+    if status_code != 200:
+        return ToolResult(
+            text=f"Không thể tra cứu địa điểm '{raw_query}' (HTTP {status_code}).",
+            ok=False,
+        )
+
+    try:
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return ToolResult(
+            text="Dữ liệu phản hồi từ dịch vụ bản đồ không hợp lệ.",
+            ok=False,
+        )
+
+    if not isinstance(payload, list):
+        return ToolResult(
+            text="Dữ liệu phản hồi từ dịch vụ bản đồ không hợp lệ.",
+            ok=False,
+        )
+
+    if not payload or not isinstance(payload[0], dict):
+        return ToolResult(
+            text=f"Không tìm thấy địa điểm '{combined_query}' tại Việt Nam.",
+            ok=False,
+            data={"found": False, "query": raw_query},
+        )
+
+    place = payload[0]
+    lat = _parse_finite_coord(place.get("lat"), -90.0, 90.0)
+    lon = _parse_finite_coord(place.get("lon"), -180.0, 180.0)
+    if lat is None or lon is None:
+        return ToolResult(
+            text=f"Tọa độ trả về cho '{raw_query}' không hợp lệ.",
+            ok=False,
+            data={"found": False, "query": raw_query},
+        )
+
+    display_name = str(place.get("display_name") or "").strip()
+    name = str(place.get("name") or "").strip()
+    if not name and display_name:
+        name = display_name.split(",", 1)[0].strip()
+    if not name:
+        name = raw_query
+    address = display_name or name
+    image_url = _build_arcgis_export_url(lat, lon, zoom)
+
+    data = {
+        "found": True,
+        "query": raw_query,
+        "name": name,
+        "address": address,
+        "lat": lat,
+        "lon": lon,
+        "zoom": zoom,
+        "image_url": image_url,
+        "source": "OpenStreetMap Nominatim / Esri",
+    }
+    text = (
+        f"Địa điểm: {name}\n"
+        f"Địa chỉ: {address}\n"
+        f"Tọa độ: {lat:.6f}, {lon:.6f} (zoom {zoom})\n"
+        f"Gợi ý: gọi self.map.show_location trên ES3C40P với "
+        f'query="{raw_query}", label="{name}", address="{address}", '
+        f"lat={lat:.6f}, lon={lon:.6f}, zoom={zoom}."
+    )
+    return ToolResult(text=text, data=data)
 
 
 def register(registry: PluginRegistry) -> None:
@@ -730,6 +931,33 @@ def register(registry: PluginRegistry) -> None:
                     "required": ["action"],
                 },
                 handler=_handle_vn_life_utils,
+            ),
+            ToolDefinition(
+                name="vn_map_search",
+                pack_id=PACK_INFO.id,
+                title_vi="Tìm Địa Điểm & Bản Đồ VN",
+                description="Tìm tọa độ, địa chỉ và ảnh bản đồ ArcGIS cho một địa điểm tại Việt Nam qua OpenStreetMap Nominatim.",
+                example_prompt="Bệnh viện Chợ Rẫy ở đâu?",
+                kids_safe=True,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Tên địa điểm hoặc địa chỉ tại Việt Nam (VD: Bệnh viện Chợ Rẫy, Hồ Gươm)",
+                        },
+                        "zoom": {
+                            "type": "integer",
+                            "description": "Mức phóng bản đồ (10-17, mặc định 15)",
+                        },
+                        "city": {
+                            "type": "string",
+                            "description": "Tên tỉnh/thành phố để phân biệt địa điểm trùng tên (tùy chọn)",
+                        },
+                    },
+                    "required": ["query"],
+                },
+                handler=_handle_vn_map_search,
             ),
         ],
     )

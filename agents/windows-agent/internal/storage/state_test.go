@@ -38,6 +38,34 @@ func TestCredentialsDPAPIRoundTrip(t *testing.T) {
 	if loaded.AgentToken != token {
 		t.Fatalf("token mismatch: got %q want %q", loaded.AgentToken, token)
 	}
+
+	// CRIT-03: ResealCredentialsToCurrentUser re-seals machine-scope blob into current-user DPAPI scope.
+	credPath := config.CredentialsPath(dir)
+	if err := ResealCredentialsToCurrentUser(credPath); err != nil {
+		t.Fatalf("ResealCredentialsToCurrentUser failed: %v", err)
+	}
+	resealedBytes, err := os.ReadFile(credPath)
+	if err != nil {
+		t.Fatalf("read resealed credentials: %v", err)
+	}
+	if bytes.Contains(resealedBytes, []byte(token)) {
+		t.Fatal("CRIT-03 violation: resealed credentials contain plaintext token!")
+	}
+	if bytes.Equal(diskBytes, resealedBytes) {
+		t.Fatal("CRIT-03: expected resealed credentials blob to differ from initial machine-scope blob")
+	}
+	loadedAfter, err := LoadCredentials(dir)
+	if err != nil {
+		t.Fatalf("LoadCredentials after reseal failed: %v", err)
+	}
+	if loadedAfter.AgentToken != token {
+		t.Fatalf("token mismatch after reseal: got %q want %q", loadedAfter.AgentToken, token)
+	}
+
+	// Verify HardenedDataDACL SDDL matches expected strict SYSTEM+Admin policy.
+	if HardenedDataDACL != "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" {
+		t.Fatalf("unexpected HardenedDataDACL: %s", HardenedDataDACL)
+	}
 }
 
 func TestOfflineStateHMACAndTamperDetection(t *testing.T) {

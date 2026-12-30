@@ -157,7 +157,18 @@ def main() -> int:
             env["PYTHONPATH"] = str(app_root)
             log.info("Starting uvicorn from container image: %s", app_root)
 
-        cmd = [sys.executable, "-m", "uvicorn", "app.main:app", "--host", host, "--port", port]
+        cmd = [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            host,
+            "--port",
+            port,
+            "--ws-max-size",
+            "131072",
+        ]
         started = time.monotonic()
         _child = subprocess.Popen(cmd, env=env, cwd=str(child_cwd))
         rc = _child.wait()

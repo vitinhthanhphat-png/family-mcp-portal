@@ -33,14 +33,39 @@ const (
 	ServiceName        = "FamilyMCPAgent"
 	ServiceDisplayName = "Family MCP Parental Agent"
 	ServiceDescription = "Family MCP Portal Windows Parental Control Service (Session 0 SYSTEM)"
+
+	notifierQueueCap          = 16
+	timeRequestRateLimitWindow = 60 * time.Second
 )
 
-// pipeNotifier routes toast notifications to the connected --ui-helper over Named Pipe,
-// falling back to WTSSendMessageW when the helper is disconnected.
+type toastNotification struct {
+	title          string
+	message        string
+	canRequestTime bool
+}
+
+// pipeNotifier routes toast notifications asynchronously over a bounded non-blocking channel (cap 16)
+// to the connected --ui-helper over Named Pipe, falling back to WTSSendMessageW when disconnected
+// or when the pipe write fails (HIGH-07). Notify NEVER blocks policy or WS loops.
 type pipeNotifier struct {
 	mu       sync.Mutex
 	writer   io.Writer
 	fallback enforcer.Notifier
+	queue    chan toastNotification
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	doneCh   chan struct{}
+}
+
+func newPipeNotifier(fallback enforcer.Notifier) *pipeNotifier {
+	n := &pipeNotifier{
+		fallback: fallback,
+		queue:    make(chan toastNotification, notifierQueueCap),
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
+	}
+	go n.dispatchLoop()
+	return n
 }
 
 func (n *pipeNotifier) SetWriter(w io.Writer) {
@@ -50,31 +75,79 @@ func (n *pipeNotifier) SetWriter(w io.Writer) {
 }
 
 func (n *pipeNotifier) Notify(title, message string, canRequestTime bool) error {
+	item := toastNotification{
+		title:          title,
+		message:        message,
+		canRequestTime: canRequestTime,
+	}
+	select {
+	case <-n.stopCh:
+		return nil
+	default:
+	}
+	select {
+	case n.queue <- item:
+		return nil
+	default:
+		// Bounded queue full: evict oldest pending toast and enqueue newest without blocking.
+		select {
+		case <-n.queue:
+		default:
+		}
+		select {
+		case n.queue <- item:
+		default:
+		}
+		return nil
+	}
+}
+
+func (n *pipeNotifier) Close() {
+	n.stopOnce.Do(func() {
+		close(n.stopCh)
+	})
+	<-n.doneCh
+}
+
+func (n *pipeNotifier) dispatchLoop() {
+	defer close(n.doneCh)
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case item := <-n.queue:
+			n.deliver(item)
+		}
+	}
+}
+
+func (n *pipeNotifier) deliver(item toastNotification) {
 	n.mu.Lock()
 	w := n.writer
+	fb := n.fallback
 	n.mu.Unlock()
 
 	if w != nil {
 		err := ipc.WriteMessage(w, ipc.Message{
 			Type:           ipc.MsgToast,
-			Title:          title,
-			Text:           message,
-			CanRequestTime: canRequestTime,
+			Title:          item.title,
+			Text:           item.message,
+			CanRequestTime: item.canRequestTime,
 		})
 		if err == nil {
-			return nil
+			return
 		}
 	}
-	if n.fallback != nil {
-		return n.fallback.Notify(title, message, canRequestTime)
+	if fb != nil {
+		_ = fb.Notify(item.title, item.message, item.canRequestTime)
 	}
-	return nil
 }
 
 // Runtime coordinates clock, policy evaluation, enforcement, offline state, transport, and IPC.
 type Runtime struct {
 	dataDir string
 	version string
+	bootID  string
 	cfg     config.AgentConfig
 	token   string
 	clk     *clock.MonotonicClock
@@ -82,17 +155,19 @@ type Runtime struct {
 	cli     *transport.Client
 	notif   *pipeNotifier
 
-	mu                  sync.Mutex
-	policyVersion       int64
-	cachedPolicy        *protocol.PolicySyncPayload
-	localDate           string
-	localUsedSec        int
-	localStudySec       int
-	lastSeq             int64
-	screenLocked        bool
-	foregroundApp       string
-	idleSec             int
-	lastHelperTelemetry time.Time
+	mu                    sync.Mutex
+	policyVersion         int64
+	lastPolicyServerEpoch int64
+	cachedPolicy          *protocol.PolicySyncPayload
+	localDate             string
+	localUsedSec          int
+	localStudySec         int
+	lastSeq               int64
+	screenLocked          bool
+	foregroundApp         string
+	idleSec               int
+	lastHelperTelemetry   time.Time
+	lastTimeReqAt         time.Time
 
 	bucketActiveSec int
 	bucketStudySec  int
@@ -115,13 +190,13 @@ func NewRuntime(dataDir, version string) (*Runtime, error) {
 	}
 
 	clk := clock.New(clock.WithMonoSource(winapi.GetTickCount64))
-	notif := &pipeNotifier{
-		fallback: enforcer.OSNotifier{ProcMgr: enforcer.OSProcessManager{}},
-	}
+	notif := newPipeNotifier(enforcer.OSNotifier{ProcMgr: enforcer.OSProcessManager{}})
+	bootID := protocol.NewBootID()
 
 	r := &Runtime{
 		dataDir:       dataDir,
 		version:       version,
+		bootID:        bootID,
 		cfg:           cfg,
 		token:         creds.AgentToken,
 		clk:           clk,
@@ -149,6 +224,7 @@ func NewRuntime(dataDir, version string) (*Runtime, error) {
 	var restoredEvents []protocol.EventPayload
 	if st, err := storage.LoadState(dataDir, creds.AgentToken); err == nil {
 		r.policyVersion = st.PolicyVersion
+		r.lastPolicyServerEpoch = st.LastPolicyServerEpoch
 		r.cachedPolicy = st.CachedPolicy
 		r.localDate = st.LocalDate
 		r.localUsedSec = st.LocalUsedSeconds
@@ -185,20 +261,23 @@ func NewRuntime(dataDir, version string) (*Runtime, error) {
 		AgentToken:   creds.AgentToken,
 		AgentVersion: version,
 		OSInfo:       osInfo,
+		BootID:       bootID,
 		Clock:        clk,
 		HeartbeatSec: cfg.HeartbeatIntervalSec,
 		Handlers: transport.Handlers{
-			CurrentPolicyVersion: r.currentPolicyVersion,
-			BuildHeartbeat:       r.buildHeartbeat,
-			OnHelloAck:           r.onHelloAck,
-			OnPolicySync:         r.onPolicySync,
-			OnUsageAck:           r.onUsageAck,
+			CurrentPolicyVersion:     r.currentPolicyVersion,
+			CurrentPolicyServerEpoch: r.currentPolicyServerEpoch,
+			BuildHeartbeat:           r.buildHeartbeat,
+			OnHelloAck:               r.onHelloAck,
+			OnPolicySync:             r.onPolicySync,
+			OnUsageAck:               r.onUsageAck,
 			OnCommand: func(ctx context.Context, cmd protocol.CommandPayload) protocol.CommandAckPayload {
 				return r.enf.ExecuteCommand(ctx, cmd, r.clk.NowUTC().Unix())
 			},
 		},
 	})
 	if err != nil {
+		notif.Close()
 		return nil, fmt.Errorf("init transport client: %w", err)
 	}
 	cli.RestoreQueues(restoredUsage, restoredEvents)
@@ -231,6 +310,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 	<-ctx.Done()
 	r.cli.SendCleanShutdown("service_stop")
 	r.persistState()
+	r.notif.Close()
 	wg.Wait()
 	return nil
 }
@@ -296,23 +376,33 @@ func (r *Runtime) HandleHelperConnection(ctx context.Context, conn io.ReadWriteC
 			r.mu.Lock()
 			r.foregroundApp = msg.ForegroundApp
 			r.idleSec = msg.IdleSec
-			if msg.ScreenLocked {
-				r.screenLocked = true
-			}
+			// HIGH-09: NEVER allow untrusted IPC msg.ScreenLocked to pause quota counting.
+			// Lock state is updated exclusively by Windows SCM WTS SessionChange events.
 			r.lastHelperTelemetry = time.Now()
 			r.mu.Unlock()
 
 		case ipc.MsgTimeRequest:
+			now := time.Now()
+			r.mu.Lock()
+			if !r.lastTimeReqAt.IsZero() && now.Sub(r.lastTimeReqAt) < timeRequestRateLimitWindow {
+				r.mu.Unlock()
+				continue
+			}
+			r.lastTimeReqAt = now
+			r.mu.Unlock()
+
 			mins := msg.RequestedMinutes
 			if mins < 5 {
 				mins = 15
 			}
-			r.cli.SendEvent(ctx, protocol.EventPayload{
-				Kind:             protocol.EventTimeRequest,
-				Reason:           msg.Reason,
-				RequestedMinutes: mins,
-				Minutes:          mins,
-			})
+			if r.cli != nil {
+				r.cli.SendEvent(ctx, protocol.EventPayload{
+					Kind:             protocol.EventTimeRequest,
+					Reason:           msg.Reason,
+					RequestedMinutes: mins,
+					Minutes:          mins,
+				})
+			}
 		}
 	}
 }
@@ -436,6 +526,7 @@ func (r *Runtime) flushUsageMinute(ctx context.Context) {
 
 	delta := protocol.UsageDeltaPayload{
 		Seq:            seq,
+		BootID:         r.bootID,
 		DateLocal:      dateLocal,
 		WindowSec:      60,
 		ActiveDeltaSec: active,
@@ -512,18 +603,21 @@ func (r *Runtime) evaluateAndEnforce(ctx context.Context) {
 func (r *Runtime) persistState() {
 	r.mu.Lock()
 	st := storage.OfflineState{
-		PolicyVersion:     r.policyVersion,
-		CachedPolicy:      r.cachedPolicy,
-		ClockAnchor:       r.clk.Snapshot(),
-		LastSeq:           r.lastSeq,
-		LocalDate:         r.localDate,
-		LocalUsedSeconds:  r.localUsedSec,
-		LocalStudySeconds: r.localStudySec,
-		UpdatedUTCEpoch:   r.clk.NowUTC().Unix(),
+		PolicyVersion:         r.policyVersion,
+		LastPolicyServerEpoch: r.lastPolicyServerEpoch,
+		CachedPolicy:          r.cachedPolicy,
+		ClockAnchor:           r.clk.Snapshot(),
+		LastSeq:               r.lastSeq,
+		LocalDate:             r.localDate,
+		LocalUsedSeconds:      r.localUsedSec,
+		LocalStudySeconds:     r.localStudySec,
+		UpdatedUTCEpoch:       r.clk.NowUTC().Unix(),
 	}
 	r.mu.Unlock()
 
-	st.PendingUsage, st.PendingEvents = r.cli.SnapshotQueues()
+	if r.cli != nil {
+		st.PendingUsage, st.PendingEvents = r.cli.SnapshotQueues()
+	}
 	if err := storage.SaveState(r.dataDir, r.token, st); err != nil {
 		log.Printf("[storage] persistState failed: %v", err)
 	}
@@ -533,6 +627,12 @@ func (r *Runtime) currentPolicyVersion() int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.policyVersion
+}
+
+func (r *Runtime) currentPolicyServerEpoch() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastPolicyServerEpoch
 }
 
 func (r *Runtime) effectiveTimezone() string {
@@ -584,13 +684,26 @@ func (r *Runtime) onHelloAck(ack protocol.HelloAckPayload) {
 
 func (r *Runtime) onPolicySync(_ []byte, p *protocol.PolicySyncPayload) {
 	r.mu.Lock()
+	// MED-03: Enforce monotonic ServerUTCEpoch to block same-version policy replays.
+	if r.lastPolicyServerEpoch > 0 && p.ServerUTCEpoch < r.lastPolicyServerEpoch {
+		r.mu.Unlock()
+		return
+	}
+	if p.ServerUTCEpoch > r.lastPolicyServerEpoch {
+		r.lastPolicyServerEpoch = p.ServerUTCEpoch
+	}
 	r.policyVersion = p.PolicyVersion
 	pCopy := *p
 	r.cachedPolicy = &pCopy
-	if p.DateLocal != "" && r.localDate != p.DateLocal {
-		r.localDate = p.DateLocal
-		r.localUsedSec = 0
-		r.localStudySec = 0
+	// MED-03: Reset local usage counters ONLY when date strictly advances forward (YYYY-MM-DD).
+	if p.DateLocal != "" {
+		if r.localDate == "" {
+			r.localDate = p.DateLocal
+		} else if p.DateLocal > r.localDate {
+			r.localDate = p.DateLocal
+			r.localUsedSec = 0
+			r.localStudySec = 0
+		}
 	}
 	r.mu.Unlock()
 

@@ -151,3 +151,60 @@ func TestMonotonicClock_NormalRebootForward(t *testing.T) {
 		t.Fatalf("unexpected NowUTC after normal reboot: %d", clk.NowUTC().Unix())
 	}
 }
+
+func TestMonotonicClock_SyncServerLowersPoisonedHighWater_HIGH10(t *testing.T) {
+	// OS wall clock poisoned to year 2099 prior to first server sync!
+	poisonedFuture := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+	realServerUTC := int64(1798468200) // 2026-12-28T14:30:00Z
+	monoMs := int64(10_000)
+
+	clk := New(
+		WithMonoSource(func() int64 { return monoMs }),
+		WithWallSource(func() time.Time { return poisonedFuture }),
+	)
+	// Bogus pre-2023 server epoch must be ignored.
+	clk.SyncServer(100)
+	if clk.NowUTC().Unix() < poisonedFuture.Unix() {
+		t.Fatal("invalid server epoch < 1700000000 should be ignored")
+	}
+
+	// Authoritative server sync MUST lower highWaterUTC down to realServerUTC!
+	st := clk.SyncServer(realServerUTC)
+	if !st.Detected {
+		t.Fatalf("expected skew detected vs 2099 wall clock, got %+v", st)
+	}
+	if st.TrustedUTCSec != realServerUTC {
+		t.Fatalf("expected trusted UTC reset to %d, got %d", realServerUTC, st.TrustedUTCSec)
+	}
+	monoMs += 15_000
+	if got := clk.NowUTC().Unix(); got != realServerUTC+15 {
+		t.Fatalf("highWaterUTC stayed poisoned! got %d want %d", got, realServerUTC+15)
+	}
+}
+
+func TestMonotonicClock_LoadAnchorDetectsSameBootJump_HIGH10(t *testing.T) {
+	baseEpoch := int64(1798468200)
+	snap := PersistedAnchor{
+		LastTrustedUTCEpoch: baseEpoch,
+		LastBootTickMs:      100_000,
+		LastWallUTCEpoch:    baseEpoch,
+	}
+
+	// Same boot (+60s monotonic elapsed), but child jumped OS wall clock forward +1 day!
+	monoMs := int64(160_000)
+	wall := time.Unix(baseEpoch+86400, 0).UTC()
+	clk := New(
+		WithMonoSource(func() int64 { return monoMs }),
+		WithWallSource(func() time.Time { return wall }),
+	)
+	st := clk.LoadAnchor(snap)
+	if !st.Detected {
+		t.Fatalf("expected same-boot forward jump detected, got %+v", st)
+	}
+	if st.TrustedUTCSec != baseEpoch+60 {
+		t.Fatalf("expected trusted UTC derived from same-boot monotonic delta (%d), got %d", baseEpoch+60, st.TrustedUTCSec)
+	}
+	if clk.NowUTC().Unix() != baseEpoch+60 {
+		t.Fatalf("NowUTC accepted same-boot jump! got %d want %d", clk.NowUTC().Unix(), baseEpoch+60)
+	}
+}

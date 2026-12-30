@@ -76,6 +76,19 @@
             </select>
           </div>
         </div>
+        <label for="d-mem-scope">🔒 Phạm vi Sổ nhớ &amp; Lời nhắc (ACL theo thiết bị)</label>
+        <select id="d-mem-scope">
+          <option value="all_family">🌐 Cả gia đình (đọc &amp; ghi mọi thành viên)</option>
+          <option value="member_and_shared">👤+🏠 Thành viên mặc định + Chung (chung)</option>
+          <option value="member_only">🔐 Chỉ đúng 1 thành viên mặc định (riêng tư)</option>
+          <option value="custom">🎯 Tùy chọn nhiều thành viên cụ thể...</option>
+        </select>
+        <div id="d-mem-custom-wrap" class="hidden mt-6">
+          <div class="muted">Chọn các thành viên thiết bị này được phép đọc &amp; ghi:</div>
+          <div class="checks" id="d-mem-checks"></div>
+          <input id="d-mem-extra" class="mt-6" placeholder="Thêm tag khác (cách nhau dấu phẩy, VD: be_bo, be_na)">
+        </div>
+        <div id="d-mem-kids-note" class="muted mt-4 hidden">🛡️ Khi bật Kids Mode, thiết bị luôn giới hạn tối đa ở thành viên mặc định (và <code>chung</code> nếu không chọn chế độ chỉ 1 thành viên).</div>
         <label>Chọn Pack công cụ cho thiết bị này</label>
         <div class="checks" id="d-packs">
           <label class="chk"><input type="checkbox" value="vietnam_life" checked> 🇻🇳 Đời sống VN</label>
@@ -117,6 +130,39 @@
       <div class="row mt-8">
         <button type="button" id="btn-token-copy" class="btn pri sm">📋 Copy Token</button>
         <span id="token-copy-msg" class="muted"></span>
+      </div>
+    </div>
+
+    <div id="dev-scope-editor" class="card scope-editor hidden">
+      <div class="row justify-between">
+        <h3 id="de-title">🔒 Cấu hình phạm vi Sổ nhớ &amp; Lời nhắc</h3>
+        <button type="button" id="btn-de-close" class="btn sec sm">Đóng</button>
+      </div>
+      <div class="row mt-6">
+        <div class="flex-1">
+          <label for="de-member">Thành viên mặc định</label>
+          <select id="de-member"></select>
+        </div>
+        <div class="flex-1">
+          <label for="de-scope">Phạm vi Sổ nhớ &amp; Lời nhắc</label>
+          <select id="de-scope">
+            <option value="all_family">🌐 Cả gia đình (đọc &amp; ghi mọi thành viên)</option>
+            <option value="member_and_shared">👤+🏠 Thành viên mặc định + Chung (chung)</option>
+            <option value="member_only">🔐 Chỉ đúng 1 thành viên mặc định (riêng tư)</option>
+            <option value="custom">🎯 Tùy chọn nhiều thành viên cụ thể...</option>
+          </select>
+        </div>
+      </div>
+      <div id="de-custom-wrap" class="hidden mt-8">
+        <div class="muted">Chọn các thành viên được phép đọc &amp; ghi:</div>
+        <div class="checks" id="de-checks"></div>
+        <input id="de-extra" class="mt-6" placeholder="Thêm tag mới (cách nhau dấu phẩy, VD: be_bo, be_na)">
+      </div>
+      <div id="de-kids-note" class="muted mt-6 hidden">🛡️ Thiết bị đang bật Kids Mode: phạm vi thực thi luôn giới hạn tối đa ở thành viên mặc định (+ <code>chung</code> nếu không chọn chế độ chỉ 1 thành viên).</div>
+      <div class="row mt-12">
+        <button type="button" id="btn-de-save" class="btn pri sm">💾 Lưu phạm vi</button>
+        <button type="button" id="btn-de-cancel" class="btn sec sm">Hủy</button>
+        <span id="de-msg" class="muted"></span>
       </div>
     </div>
 

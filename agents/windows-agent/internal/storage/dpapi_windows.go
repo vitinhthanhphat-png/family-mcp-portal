@@ -54,8 +54,21 @@ func (b *dataBlob) bytes() []byte {
 }
 
 // DPAPIProtect encrypts plaintext with Windows DPAPI (CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN)
-// so Session 0 NT AUTHORITY\SYSTEM can persist and recover secrets across restarts.
+// for initial Administrator --pair handoff to the Session 0 NT AUTHORITY\SYSTEM service.
+// Upon service startup, ResealCredentialsToCurrentUser re-seals credentials with DPAPIProtectUser.
 func DPAPIProtect(plaintext []byte) ([]byte, error) {
+	return dpapiProtectWithFlags(plaintext, cryptProtectLocalMachine|cryptProtectUIForbidden)
+}
+
+// DPAPIProtectUser encrypts plaintext with Windows DPAPI scoped strictly to the CURRENT user account
+// (CRYPTPROTECT_UI_FORBIDDEN WITHOUT CRYPTPROTECT_LOCAL_MACHINE) (CRIT-03).
+// When called by the Session 0 NT AUTHORITY\SYSTEM service, NO standard user or non-SYSTEM process
+// can decrypt the sealed blob even if they obtain a copy of the file.
+func DPAPIProtectUser(plaintext []byte) ([]byte, error) {
+	return dpapiProtectWithFlags(plaintext, cryptProtectUIForbidden)
+}
+
+func dpapiProtectWithFlags(plaintext []byte, flags uint32) ([]byte, error) {
 	if len(plaintext) == 0 {
 		return nil, errors.New("dpapi protect: empty plaintext")
 	}
@@ -69,7 +82,7 @@ func DPAPIProtect(plaintext []byte) ([]byte, error) {
 		uintptr(unsafe.Pointer(entBlob)),
 		0, // pvReserved
 		0, // pPromptStruct
-		uintptr(cryptProtectLocalMachine|cryptProtectUIForbidden),
+		uintptr(flags),
 		uintptr(unsafe.Pointer(&outBlob)),
 	)
 	if r1 == 0 {

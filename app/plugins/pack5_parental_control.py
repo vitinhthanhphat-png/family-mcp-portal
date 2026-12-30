@@ -15,6 +15,7 @@ from typing import Any
 
 from app.core.plugin_base import ToolContext, ToolDefinition, ToolPackInfo, ToolResult
 from app.core.registry import PluginRegistry
+from app.parental.models import SERVICE_ALIASES, validate_service_list
 from app.parental.service import ParentalService
 
 PACK_INFO = ToolPackInfo(
@@ -54,7 +55,7 @@ def _require_adult_role(ctx: ToolContext) -> ToolResult | None:
 
 
 def _is_voice_gateway(ctx: ToolContext) -> bool:
-    return ctx.gateway in ("xiaozhi_wss", "gemini_live", "mcp_http")
+    return not (ctx.gateway == "sandbox" and ctx.auth_scope == "sandbox")
 
 
 async def _handle_my_time(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -64,13 +65,14 @@ async def _handle_my_time(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     svc = _get_service(ctx)
     assert svc is not None
 
-    # SEC-08 / SEC-19: In kids_mode or child device, ignore caller child_slug and enforce active_member
-    if ctx.kids_mode or ctx.device_role == "child":
+    # SEC-08 / SEC-19: In kids_mode or child device, ignore caller child_slug and enforce exact active_member
+    is_child_ctx = bool(ctx.kids_mode or ctx.device_role == "child")
+    if is_child_ctx:
         target_q = ctx.active_member
     else:
         target_q = str(args.get("child_slug") or ctx.active_member or "").strip()
 
-    child = svc.resolve_child(target_q)
+    child = svc.resolve_child(target_q, exact_only=is_child_ctx)
     if not child:
         return ToolResult(text=f"Chưa tìm thấy hồ sơ bé '{target_q}'. Nhờ ba mẹ tạo hồ sơ trên Portal nhé!", ok=False)
 
@@ -96,12 +98,13 @@ async def _handle_request_bonus(args: dict[str, Any], ctx: ToolContext) -> ToolR
     svc = _get_service(ctx)
     assert svc is not None
 
-    if ctx.kids_mode or ctx.device_role == "child":
+    is_child_ctx = bool(ctx.kids_mode or ctx.device_role == "child")
+    if is_child_ctx:
         target_q = ctx.active_member
     else:
         target_q = str(args.get("child_slug") or ctx.active_member or "").strip()
 
-    child = svc.resolve_child(target_q)
+    child = svc.resolve_child(target_q, exact_only=is_child_ctx)
     if not child:
         return ToolResult(text=f"Không tìm thấy hồ sơ bé '{target_q}'.", ok=False)
 
@@ -179,21 +182,34 @@ async def _handle_control_device(args: dict[str, Any], ctx: ToolContext) -> Tool
     }
     relax_actions = {"unlock_temp", "resume_all", "study_mode_off", "sleep_mode_off"}
 
-    # Tier 1: Restrict-only actions run immediately; shared speaker notifies Telegram with 1-tap Undo
+    # Tier 1: Restrict-only actions run immediately (strictly monotonic on voice gateways); shared speaker notifies Telegram with stateful Undo
     if action in restrict_map:
         desired = restrict_map[action]
+        is_voice = _is_voice_gateway(ctx)
         names: list[str] = []
+        errors: list[str] = []
         for ch in targets:
-            await svc.set_child_mode(
-                ch["id"],
-                mode=desired,
-                duration_minutes=duration,
-                actor=f"{ctx.gateway}:{ctx.device_id}",
-                notify_shared_undo=(ctx.device_role == "shared" and _is_voice_gateway(ctx)),
-            )
-            names.append(ch["display_name"])
+            try:
+                await svc.set_child_mode(
+                    ch["id"],
+                    mode=desired,
+                    duration_minutes=duration,
+                    actor=f"{ctx.gateway}:{ctx.device_id}",
+                    notify_shared_undo=(ctx.device_role == "shared" and is_voice),
+                    enforce_monotonic=is_voice,
+                )
+                names.append(ch["display_name"])
+            except ValueError as exc:
+                if len(targets) == 1:
+                    return ToolResult(text=str(exc), ok=False)
+                errors.append(f"{ch['display_name']}: {exc}")
+        if not names:
+            return ToolResult(text="; ".join(errors) or "Không thể áp dụng chế độ này.", ok=False)
+        msg_out = f"Đã bật chế độ '{desired}' cho: {', '.join(names)}."
+        if errors:
+            msg_out += " Bỏ qua: " + "; ".join(errors)
         return ToolResult(
-            text=f"Đã bật chế độ '{desired}' cho: {', '.join(names)}.",
+            text=msg_out,
             ok=True,
             data={"action": action, "targets": [c["slug"] for c in targets]},
         )
@@ -209,21 +225,29 @@ async def _handle_control_device(args: dict[str, Any], ctx: ToolContext) -> Tool
                 verified = True
 
             if not verified:
+                if target_q.lower() in ("all", "tat_ca", "cả nhà") or len(targets) > 1:
+                    return ToolResult(
+                        text="Không cho phép mở khóa hàng loạt (target='all') qua giọng nói chưa xác thực. Vui lòng chọn cụ thể 1 bé hoặc xác thực bằng TOTP/Telegram.",
+                        ok=False,
+                    )
                 req_ids: list[str] = []
                 action_kind = "unlock_temp" if action == "unlock_temp" else "resume_auto"
                 req_min = max(5, min(180, duration or 30)) if action_kind == "unlock_temp" else 0
                 for ch in targets:
-                    res = await svc.create_approval_request(
-                        child_id=ch["id"],
-                        requested_minutes=req_min,
-                        reason=f"Lệnh thoại '{action}' từ thiết bị {ctx.device_id}",
-                        source=ctx.gateway,
-                        source_device_id=ctx.device_id,
-                        action_kind=action_kind,
-                        action_payload={"action": action},
-                        ttl_seconds=300,
-                        enforce_kid_rate_limit=False,
-                    )
+                    try:
+                        res = await svc.create_approval_request(
+                            child_id=ch["id"],
+                            requested_minutes=req_min,
+                            reason=f"Lệnh thoại '{action}' từ thiết bị {ctx.device_id}",
+                            source=ctx.gateway,
+                            source_device_id=ctx.device_id,
+                            action_kind=action_kind,
+                            action_payload={"action": action},
+                            ttl_seconds=300,
+                            enforce_kid_rate_limit=True,
+                        )
+                    except ValueError as exc:
+                        return ToolResult(text=str(exc), ok=False)
                     req_ids.append(res["request"]["id"])
                 return ToolResult(
                     text="Yêu cầu mở khóa cần xác nhận của phụ huynh — đã gửi nút duyệt tới Telegram của ba mẹ (và Web Portal).",
@@ -277,6 +301,15 @@ async def _handle_grant_time(args: dict[str, Any], ctx: ToolContext) -> ToolResu
         return ToolResult(text=res.get("summary_vi") or res.get("detail") or "Đã xử lý.", ok=bool(res.get("ok")))
 
     if action == "award_points":
+        if _is_voice_gateway(ctx) and ctx.device_role != "parent":
+            if not auth_code:
+                return ToolResult(
+                    text="Thưởng điểm trên loa dùng chung yêu cầu thiết bị phụ huynh (parent) hoặc mã xác thực TOTP 6 số.",
+                    ok=False,
+                )
+            ok_code, msg = await svc.verify_parent_code(auth_code, device_id=ctx.device_id, is_voice=True)
+            if not ok_code:
+                return ToolResult(text=msg, ok=False)
         child = svc.resolve_child(child_q)
         if not child:
             return ToolResult(text=f"Không tìm thấy hồ sơ bé '{child_q}'.", ok=False)
@@ -314,16 +347,19 @@ async def _handle_grant_time(args: dict[str, Any], ctx: ToolContext) -> ToolResu
                 if not child:
                     return ToolResult(text=f"Không tìm thấy hồ sơ bé '{child_q}'.", ok=False)
                 mins = max(5, min(180, amount))
-                res = await svc.create_approval_request(
-                    child_id=child["id"],
-                    requested_minutes=mins,
-                    reason=f"Thưởng +{mins} phút qua giọng nói ({ctx.device_id})",
-                    source=ctx.gateway,
-                    source_device_id=ctx.device_id,
-                    action_kind="bonus_time",
-                    ttl_seconds=300,
-                    enforce_kid_rate_limit=False,
-                )
+                try:
+                    res = await svc.create_approval_request(
+                        child_id=child["id"],
+                        requested_minutes=mins,
+                        reason=f"Thưởng +{mins} phút qua giọng nói ({ctx.device_id})",
+                        source=ctx.gateway,
+                        source_device_id=ctx.device_id,
+                        action_kind="bonus_time",
+                        ttl_seconds=300,
+                        enforce_kid_rate_limit=True,
+                    )
+                except ValueError as exc:
+                    return ToolResult(text=str(exc), ok=False)
                 return ToolResult(
                     text=f"Đã gửi yêu cầu cộng +{mins} phút cho {child['display_name']} tới Telegram của ba mẹ để xác nhận.",
                     ok=True,
@@ -372,6 +408,9 @@ async def _handle_filter_toggle(args: dict[str, Any], ctx: ToolContext) -> ToolR
         return ToolResult(text=f"Không tìm thấy hồ sơ bé '{child_q}'.", ok=False)
     if not service_name:
         return ToolResult(text="Cần chọn dịch vụ (youtube, tiktok, roblox, facebook, gaming_all...).", ok=False)
+    valid_targets = list(SERVICE_ALIASES.get(service_name) or validate_service_list([service_name], max_items=1))
+    if not valid_targets:
+        return ToolResult(text=f"Dịch vụ '{service_name[:40]}' không hợp lệ hoặc không được hỗ trợ.", ok=False)
 
     # Unblocking is Tier 2 relax -> require OOB Telegram 2FA or TOTP on voice (SEC-19)
     if not blocked and _is_voice_gateway(ctx):
@@ -382,17 +421,20 @@ async def _handle_filter_toggle(args: dict[str, Any], ctx: ToolContext) -> ToolR
                 return ToolResult(text=msg, ok=False)
             verified = True
         if not verified:
-            res = await svc.create_approval_request(
-                child_id=child["id"],
-                requested_minutes=0,
-                reason=f"Mở chặn dịch vụ '{service_name}' qua giọng nói ({ctx.device_id})",
-                source=ctx.gateway,
-                source_device_id=ctx.device_id,
-                action_kind="unblock_service",
-                action_payload={"service": service_name},
-                ttl_seconds=300,
-                enforce_kid_rate_limit=False,
-            )
+            try:
+                res = await svc.create_approval_request(
+                    child_id=child["id"],
+                    requested_minutes=0,
+                    reason=f"Mở chặn dịch vụ '{service_name}' qua giọng nói ({ctx.device_id})",
+                    source=ctx.gateway,
+                    source_device_id=ctx.device_id,
+                    action_kind="unblock_service",
+                    action_payload={"service": service_name},
+                    ttl_seconds=300,
+                    enforce_kid_rate_limit=True,
+                )
+            except ValueError as exc:
+                return ToolResult(text=str(exc), ok=False)
             return ToolResult(
                 text=f"Mở chặn '{service_name}' cần xác nhận của phụ huynh — đã gửi yêu cầu tới Telegram của ba mẹ.",
                 ok=True,

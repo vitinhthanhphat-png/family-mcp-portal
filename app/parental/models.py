@@ -15,6 +15,7 @@ MAX_POLICY_SCHEDULES = 300
 MAX_SCHEDULES_PER_POLICY = 16
 MAX_PAIRING_CODES = 50
 MAX_TIME_REQUESTS = 500
+MAX_PENDING_TIME_REQUESTS = 100
 MAX_PARENTAL_EVENTS = 2000
 MAX_USAGE_ROWS = 9000
 MAX_PENDING_REQ_PER_CHILD = 1
@@ -80,6 +81,7 @@ _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 _SERVICE_ID_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 _CLIENT_ID_RE = re.compile(r"^[a-z0-9_-]{2,48}$")
+_APP_NAME_ALLOW_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 
 def validate_hhmm(raw: str) -> str:
@@ -132,7 +134,7 @@ def validate_app_list(items: list[str] | tuple[str, ...] | None, max_items: int 
     out: list[str] = []
     for raw in items[:max_items]:
         s = str(raw or "").strip()
-        if not s or len(s) > 128 or any(ord(ch) < 32 or ch in ";|&$`'\"<>" for ch in s):
+        if not s or not _APP_NAME_ALLOW_RE.fullmatch(s):
             continue
         if s not in out:
             out.append(s)

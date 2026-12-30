@@ -14,6 +14,9 @@ const (
 	// DefaultSkewThresholdSec is the maximum allowed drift between the OS wall clock
 	// and the trusted monotonic clock before flagging clock_skew_detected.
 	DefaultSkewThresholdSec int64 = 120
+
+	// MinValidServerEpoch rejects bogus or epoch-zero server timestamps (Nov 2023 floor).
+	MinValidServerEpoch int64 = 1700000000
 )
 
 // PersistedAnchor is stored inside the HMAC+DPAPI offline state to detect
@@ -121,6 +124,43 @@ func (c *MonotonicClock) LoadAnchor(a PersistedAnchor) SkewStatus {
 		return c.evaluateLocked(monoMs, wallUTC)
 	}
 
+	// Same-boot service restart: monotonic boot tick is continuous, so derive exact expected UTC
+	// and detect BOTH backward and forward OS wall-clock jumps across the restart (HIGH-10).
+	if a.LastBootTickMs > 0 && monoMs >= a.LastBootTickMs {
+		expectedUTC := a.LastTrustedUTCEpoch + (monoMs-a.LastBootTickMs)/1000
+		c.anchorUTC = expectedUTC
+		c.anchorMonoMs = monoMs
+		c.highWaterUTC = expectedUTC
+		c.anchored = true
+
+		drift := wallUTC - expectedUTC
+		c.lastDriftSec = drift
+		if abs64(drift) > c.skewThresholdSec {
+			c.skewDetected = true
+			if drift < 0 {
+				c.lastReason = "clock_rollback_same_boot"
+			} else {
+				c.lastReason = "clock_jump_forward_same_boot"
+			}
+			return SkewStatus{
+				Detected:      true,
+				DriftSec:      drift,
+				TrustedUTCSec: expectedUTC,
+				WallUTCSec:    wallUTC,
+				Reason:        c.lastReason,
+			}
+		}
+
+		c.skewDetected = false
+		c.lastReason = ""
+		return SkewStatus{
+			Detected:      false,
+			DriftSec:      drift,
+			TrustedUTCSec: expectedUTC,
+			WallUTCSec:    wallUTC,
+		}
+	}
+
 	if a.LastTrustedUTCEpoch > c.highWaterUTC {
 		c.highWaterUTC = a.LastTrustedUTCEpoch
 	}
@@ -175,16 +215,16 @@ func (c *MonotonicClock) SyncServer(serverUTCEpoch int64) SkewStatus {
 	monoMs := c.monoNow()
 	wallUTC := c.wallNow().UTC().Unix()
 
-	if serverUTCEpoch <= 0 {
+	if serverUTCEpoch < MinValidServerEpoch {
 		return c.evaluateLocked(monoMs, wallUTC)
 	}
 
+	// Authoritative server UTC always resets highWaterUTC (HIGH-10) so a poisoned
+	// future OS wall clock before first sync can NEVER permanently block commands.
 	c.anchorUTC = serverUTCEpoch
 	c.anchorMonoMs = monoMs
 	c.anchored = true
-	if serverUTCEpoch > c.highWaterUTC {
-		c.highWaterUTC = serverUTCEpoch
-	}
+	c.highWaterUTC = serverUTCEpoch
 
 	drift := wallUTC - serverUTCEpoch
 	c.lastDriftSec = drift

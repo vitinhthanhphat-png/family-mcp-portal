@@ -17,6 +17,8 @@ from app.security import (
     audit_log,
     const_eq,
     create_session_token,
+    decrypt_or_legacy_plaintext,
+    encrypt_stored_secret,
     fetch_bounded_bytes,
     get_client_ip,
     get_rate_limiter,
@@ -24,8 +26,11 @@ from app.security import (
     is_misconfigured_public_mode,
     is_private_source_ip,
     redact_secrets,
+    resolve_effective_memory_tags,
     validate_device_role,
     validate_member_tag,
+    validate_memory_allowed_members,
+    validate_memory_scope,
     validate_outbound_url,
     verify_admin_request,
     verify_csrf_request,
@@ -46,6 +51,8 @@ class DeviceCreateBody(BaseModel):
     kids_mode: bool = False
     active_member: str = Field("chung", max_length=24)
     device_role: str = Field("shared", max_length=16)
+    memory_scope: str | None = Field(default=None, max_length=24)
+    memory_allowed_members: list[str] | None = Field(default=None, max_length=20)
 
 
 class DeviceUpdateBody(BaseModel):
@@ -55,6 +62,8 @@ class DeviceUpdateBody(BaseModel):
     kids_mode: bool | None = None
     active_member: str | None = Field(default=None, max_length=24)
     device_role: str | None = Field(default=None, max_length=16)
+    memory_scope: str | None = Field(default=None, max_length=24)
+    memory_allowed_members: list[str] | None = Field(default=None, max_length=20)
 
 
 class SandboxTestBody(BaseModel):
@@ -62,6 +71,8 @@ class SandboxTestBody(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
     kids_mode: bool = False
     active_member: str = Field("chung", max_length=24)
+    memory_scope: str = Field("all_family", max_length=24)
+    memory_allowed_members: list[str] = Field(default_factory=list, max_length=20)
 
 
 class MemoryCreateBody(BaseModel):
@@ -101,6 +112,12 @@ def _mask_wss(url: str) -> str:
     return redacted[:36] + ("..." if len(redacted) > 36 else "")
 
 
+def _effective_music_url(db: Any, settings: Any) -> str:
+    raw = db.get_setting("music_server_url", "").strip()
+    dec = decrypt_or_legacy_plaintext(settings, raw) if raw else ""
+    return (dec or settings.music_server_url).rstrip("/")
+
+
 def _mask_music_url(url: str) -> str:
     return redact_secrets(url) if url else ""
 
@@ -109,19 +126,30 @@ def _public_device(
     dev: dict[str, Any],
     status_info: dict[str, Any] | None = None,
     *,
+    settings: Any = None,
     include_one_time_token: bool = False,
 ) -> dict[str, Any]:
+    kids = bool(dev.get("kids_mode", False))
+    active = str(dev.get("active_member") or "chung")
+    scope = str(dev.get("memory_scope") or ("member_and_shared" if kids else "all_family"))
+    allowed = list(dev.get("memory_allowed_members") or [])
+    effective = resolve_effective_memory_tags(scope, active, allowed, kids_mode=kids)
+    raw_wss = str(dev.get("wss_url") or "")
+    dec_wss = decrypt_or_legacy_plaintext(settings, raw_wss) if (settings is not None and raw_wss) else raw_wss
     out: dict[str, Any] = {
         "id": dev["id"],
         "name": dev["name"],
         "kind": dev["kind"],
         "wss_url": "",
-        "wss_url_masked": _mask_wss(str(dev.get("wss_url") or "")),
+        "wss_url_masked": _mask_wss(dec_wss),
         "device_token_preview": str(dev.get("device_token_preview") or ""),
         "enabled_packs": list(dev.get("enabled_packs") or []),
-        "kids_mode": bool(dev.get("kids_mode", False)),
-        "active_member": str(dev.get("active_member") or "chung"),
-        "device_role": str(dev.get("device_role") or ("child" if dev.get("kids_mode") else "shared")),
+        "kids_mode": kids,
+        "active_member": active,
+        "device_role": str(dev.get("device_role") or ("child" if kids else "shared")),
+        "memory_scope": scope,
+        "memory_allowed_members": allowed,
+        "effective_memory_tags": list(effective) if effective is not None else None,
         "created_at": str(dev.get("created_at") or ""),
         "updated_at": str(dev.get("updated_at") or ""),
     }
@@ -247,7 +275,7 @@ async def api_overview(request: Request) -> dict[str, Any]:
     wss_mgr = request.app.state.wss_mgr
     devices = db.list_devices()
     online = sum(1 for d in devices if d["kind"] == "xiaozhi_wss" and wss_mgr.get_status(d["id"])["state"] == "online")
-    music_url = db.get_setting("music_server_url", "").strip() or settings.music_server_url
+    music_url = _effective_music_url(db, settings)
     parental_svc = getattr(request.app.state, "parental", None)
     p_children = len(parental_svc.store.list_children()) if parental_svc is not None else 0
     p_pending = len(parental_svc.store.list_time_requests("pending", 50)) if parental_svc is not None else 0
@@ -273,7 +301,8 @@ async def api_packs(request: Request) -> dict[str, Any]:
 
 @router.get("/devices")
 async def api_list_devices(request: Request) -> dict[str, Any]:
-    verify_admin_request(request, request.app.state.settings)
+    settings = request.app.state.settings
+    verify_admin_request(request, settings)
     db = request.app.state.db
     wss_mgr = request.app.state.wss_mgr
     items = []
@@ -283,7 +312,7 @@ async def api_list_devices(request: Request) -> dict[str, Any]:
             if d["kind"] == "xiaozhi_wss"
             else {"state": "ready", "last_error": "", "updated_at": d["updated_at"]}
         )
-        items.append(_public_device(d, status_info=status_info, include_one_time_token=False))
+        items.append(_public_device(d, status_info=status_info, settings=settings, include_one_time_token=False))
     return {"devices": items}
 
 
@@ -305,20 +334,29 @@ async def api_create_device(body: DeviceCreateBody, request: Request) -> dict[st
     member = _validate_member_or_400(body.active_member)
     try:
         role = validate_device_role(body.device_role)
+        mem_scope = (
+            validate_memory_scope(body.memory_scope)
+            if body.memory_scope is not None
+            else ("member_and_shared" if body.kids_mode else "all_family")
+        )
+        mem_allowed = validate_memory_allowed_members(body.memory_allowed_members)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     db = request.app.state.db
     wss_mgr = request.app.state.wss_mgr
+    stored_wss = encrypt_stored_secret(settings, validated_wss) if validated_wss else ""
     try:
         dev = db.create_device(
             name=body.name,
             kind=body.kind,
-            wss_url=validated_wss,
+            wss_url=stored_wss,
             enabled_packs=packs,
             kids_mode=body.kids_mode,
             active_member=member,
             device_role=role,
+            memory_scope=mem_scope,
+            memory_allowed_members=mem_allowed,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -326,7 +364,7 @@ async def api_create_device(body: DeviceCreateBody, request: Request) -> dict[st
     if dev["kind"] == "xiaozhi_wss":
         wss_mgr.ensure_device_task(dev["id"])
     audit_log("device_created", device_id=dev["id"], kind=dev["kind"], ip=get_client_ip(request, settings))
-    return {"device": _public_device(dev, include_one_time_token=True)}
+    return {"device": _public_device(dev, settings=settings, include_one_time_token=True)}
 
 
 @router.patch("/devices/{device_id}")
@@ -346,7 +384,8 @@ async def api_update_device(device_id: str, body: DeviceUpdateBody, request: Req
         patch["name"] = body.name.strip() or existing["name"]
     if body.wss_url is not None:
         if body.wss_url.strip():
-            patch["wss_url"] = _validate_wss_or_400(body.wss_url, request)
+            validated_wss = _validate_wss_or_400(body.wss_url, request)
+            patch["wss_url"] = encrypt_stored_secret(settings, validated_wss)
         elif existing["kind"] == "xiaozhi_wss":
             raise HTTPException(status_code=400, detail="Thiết bị XiaoZhi bắt buộc có wss_url hợp lệ.")
         else:
@@ -360,6 +399,16 @@ async def api_update_device(device_id: str, body: DeviceUpdateBody, request: Req
     if body.device_role is not None:
         try:
             patch["device_role"] = validate_device_role(body.device_role)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.memory_scope is not None:
+        try:
+            patch["memory_scope"] = validate_memory_scope(body.memory_scope)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.memory_allowed_members is not None:
+        try:
+            patch["memory_allowed_members"] = validate_memory_allowed_members(body.memory_allowed_members)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -377,7 +426,7 @@ async def api_update_device(device_id: str, body: DeviceUpdateBody, request: Req
         fields=",".join(sorted(patch.keys())),
         ip=get_client_ip(request, settings),
     )
-    return {"device": _public_device(updated, include_one_time_token=False)}
+    return {"device": _public_device(updated, settings=settings, include_one_time_token=False)}
 
 
 @router.post("/devices/{device_id}/rotate-token")
@@ -424,6 +473,11 @@ async def api_test_tool(body: SandboxTestBody, request: Request) -> dict[str, An
     verify_csrf_request(request, settings)
     verify_admin_request(request, settings)
     member = _validate_member_or_400(body.active_member)
+    try:
+        sb_scope = validate_memory_scope(body.memory_scope)
+        sb_allowed = tuple(validate_memory_allowed_members(body.memory_allowed_members))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     ctx = ToolContext(
         db=request.app.state.db,
         settings=settings,
@@ -433,6 +487,8 @@ async def api_test_tool(body: SandboxTestBody, request: Request) -> dict[str, An
         active_member=member,
         device_role="child" if body.kids_mode else "parent",
         auth_scope="sandbox",
+        memory_scope=sb_scope,
+        memory_allowed_members=sb_allowed,
         parental=getattr(request.app.state, "parental", None),
     )
     res = await request.app.state.registry.execute(body.tool_name, body.args, ctx)
@@ -440,6 +496,10 @@ async def api_test_tool(body: SandboxTestBody, request: Request) -> dict[str, An
 
 
 # ----- Family Hub REST (Memories / Reminders / Shopping) -----
+@router.get("/family/members")
+async def api_list_family_members(request: Request) -> dict[str, Any]:
+    verify_admin_request(request, request.app.state.settings)
+    return {"members": request.app.state.db.list_known_member_tags()}
 @router.get("/family")
 async def api_get_family(request: Request, q: str = "") -> dict[str, Any]:
     verify_admin_request(request, request.app.state.settings)
@@ -531,7 +591,7 @@ async def api_save_settings(body: SettingsUpdateBody, request: Request) -> dict[
 
     if body.music_server_url is not None:
         cleaned_music = body.music_server_url.strip().rstrip("/")
-        current_music = (db.get_setting("music_server_url", "").strip() or settings.music_server_url).rstrip("/")
+        current_music = _effective_music_url(db, settings)
         if cleaned_music and current_music and cleaned_music == _mask_music_url(current_music) and "/k/***" in cleaned_music:
             pass
         else:
@@ -540,14 +600,15 @@ async def api_save_settings(body: SettingsUpdateBody, request: Request) -> dict[
                     cleaned_music = validate_outbound_url(
                         cleaned_music,
                         allowed_schemes=("http", "https"),
-                        require_tls_public=False,
+                        require_tls_public=True,
                         block_private=settings.block_private_upstreams,
                     ).rstrip("/")
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
-            db.set_setting("music_server_url", cleaned_music)
+            stored_music = encrypt_stored_secret(settings, cleaned_music) if cleaned_music else ""
+            db.set_setting("music_server_url", stored_music)
 
-    effective_music = (db.get_setting("music_server_url", "").strip() or settings.music_server_url).rstrip("/")
+    effective_music = _effective_music_url(db, settings)
     audit_log("settings_updated", music_server_url=_mask_music_url(effective_music), ip=get_client_ip(request, settings))
     return {
         "ok": True,
@@ -602,7 +663,7 @@ async def api_music_health(request: Request) -> dict[str, Any]:
     settings = request.app.state.settings
     verify_admin_request(request, settings)
     db = request.app.state.db
-    base = (db.get_setting("music_server_url", "").strip() or settings.music_server_url).rstrip("/")
+    base = _effective_music_url(db, settings)
     if not base:
         return {"ok": False, "url": "", "status": None, "detail": "Chưa cấu hình MUSIC_SERVER_URL"}
 
@@ -611,7 +672,7 @@ async def api_music_health(request: Request) -> dict[str, Any]:
         validated = validate_outbound_url(
             base,
             allowed_schemes=("http", "https"),
-            require_tls_public=False,
+            require_tls_public=True,
             block_private=settings.block_private_upstreams,
         ).rstrip("/")
     except ValueError as exc:

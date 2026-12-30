@@ -166,7 +166,7 @@ def evaluate_child_policy(
             adult_filter=adult_filter,
         )
 
-    # 2. Manual temporary overrides explicitly toggled by parent (free / sleep / study)
+    # 2. Manual temporary overrides explicitly toggled by parent (free / sleep)
     if manual_mode == "free":
         return PolicyEvaluation(
             child_id=str(child.get("id") or ""),
@@ -200,25 +200,6 @@ def evaluate_child_policy(
             remaining_seconds=remaining_sec,
             blocked_services=_merge_entertainment(),
             active_schedule_label="Chế độ Giờ ngủ",
-            safe_search=safe_search,
-            adult_filter=adult_filter,
-        )
-
-    if manual_mode == "study":
-        return PolicyEvaluation(
-            child_id=str(child.get("id") or ""),
-            date_local=date_local,
-            local_time_hhmm=hhmm,
-            effective_mode="study",
-            network_action="block_entertainment",
-            reason_vi="Phụ huynh đang bật Chế độ Giờ học — tạm chặn YouTube, TikTok và game.",
-            used_seconds=used_sec,
-            study_seconds=study_sec,
-            bonus_minutes=bonus_min,
-            limit_seconds=limit_sec,
-            remaining_seconds=remaining_sec,
-            blocked_services=_merge_entertainment(),
-            active_schedule_label="Chế độ Giờ học",
             safe_search=safe_search,
             adult_filter=adult_filter,
         )
@@ -278,7 +259,26 @@ def evaluate_child_policy(
             adult_filter=adult_filter,
         )
 
-    # 5. Automatic Study Focus schedule
+    # 5. Manual or Automatic Study Focus
+    if manual_mode == "study":
+        return PolicyEvaluation(
+            child_id=str(child.get("id") or ""),
+            date_local=date_local,
+            local_time_hhmm=hhmm,
+            effective_mode="study",
+            network_action="block_entertainment",
+            reason_vi="Phụ huynh đang bật Chế độ Giờ học — tạm chặn YouTube, TikTok và game.",
+            used_seconds=used_sec,
+            study_seconds=study_sec,
+            bonus_minutes=bonus_min,
+            limit_seconds=limit_sec,
+            remaining_seconds=remaining_sec,
+            blocked_services=_merge_entertainment(),
+            active_schedule_label="Chế độ Giờ học",
+            safe_search=safe_search,
+            adult_filter=adult_filter,
+        )
+
     if active_study is not None:
         label = str(active_study.get("label") or "Giờ học")
         action = str(active_study.get("action") or "block_entertainment")

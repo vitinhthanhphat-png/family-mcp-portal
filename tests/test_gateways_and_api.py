@@ -40,7 +40,7 @@ def test_portal_crud_gemini_and_standard_mcp(tmp_path: Path):
         # 1. Health & Web UI
         h = client.get("/health")
         assert h.status_code == 200 and h.json()["ok"] is True
-        assert h.json()["tools"] == 26
+        assert h.json()["tools"] == 29
         assert client.get("/").status_code == 200
 
         # 2. Create a Kids Mode Gemini device
@@ -151,7 +151,7 @@ def test_xiaozhi_mcp_pagination_and_tool_call(tmp_path: Path):
         assert init_resp is not None
         assert init_resp["result"]["capabilities"]["tools"]["listChanged"] is True
 
-        # 2. Default tools/list returns all 20/20 tools in a single frame (< 65536 UTF-8 bytes)
+        # 2. Default tools/list returns all 23/23 default-pack tools in a single frame (< 65536 UTF-8 bytes)
         resp = asyncio.run(
             handle_mcp_jsonrpc(
                 {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
@@ -165,7 +165,7 @@ def test_xiaozhi_mcp_pagination_and_tool_call(tmp_path: Path):
         raw_bytes = len(json.dumps(resp, ensure_ascii=False).encode("utf-8"))
         assert raw_bytes < 65536
         assert "nextCursor" not in resp["result"]
-        assert len(resp["result"]["tools"]) == 20
+        assert len(resp["result"]["tools"]) == 23
 
         # 3. Explicit small max_bytes pagination still works cleanly when requested
         seen_tools: list[str] = []
@@ -181,7 +181,7 @@ def test_xiaozhi_mcp_pagination_and_tool_call(tmp_path: Path):
             seen_tools.extend(t["name"] for t in page)
             if not cursor:
                 break
-        assert len(seen_tools) == 20
+        assert len(seen_tools) == 23
 
         # 4. Toggling kids_mode or enabled_packs pushes notifications/tools/list_changed over active WSS
         sent_frames: list[str] = []

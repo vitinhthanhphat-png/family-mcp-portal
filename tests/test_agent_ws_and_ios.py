@@ -776,24 +776,42 @@ def test_phase2_ci_workflows_and_qr_static_audit():
     assert "500" in backend_steps_text
 
     agent_steps_text = json.dumps(ci_jobs["test-windows-agent"]["steps"])
-    assert "actions/setup-go@v5" in agent_steps_text
+    assert "actions/setup-go@" in agent_steps_text
     assert "agents/windows-agent/go.mod" in agent_steps_text
     assert "go vet ./..." in agent_steps_text
     assert "go test -race -v ./..." in agent_steps_text
     assert "GOOS=windows go vet ./..." in agent_steps_text
     assert "GOARCH=amd64" in agent_steps_text and "GOARCH=arm64" in agent_steps_text
 
-    # 2. Audit .github/workflows/release.yml (Multi-Artifact DAG + OTA backwards-compat)
+    # Every uses: action in ci.yml MUST be pinned to a full 40-char commit SHA & checkouts disable persist-credentials
+    for job in ci_jobs.values():
+        for step in job.get("steps") or []:
+            uses = str(step.get("uses") or "")
+            if uses:
+                assert re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$", uses), f"Unpinned CI action: {uses}"
+            if uses.startswith("actions/checkout@"):
+                assert (step.get("with") or {}).get("persist-credentials") is False
+
+    # 2. Audit .github/workflows/release.yml (Multi-Artifact DAG + OTA backwards-compat + SHA pinning)
     rel_raw = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     rel = yaml.safe_load(rel_raw)
     assert rel["permissions"] == {}
     assert re.search(r"^permissions:\s*\{\}", rel_raw, re.MULTILINE) is not None
+    assert "concurrency" in rel
     assert "SEMVER_RE=" in rel_raw
-    assert rel_raw.count("softprops/action-gh-release@v2") == 1
+    assert rel_raw.count("softprops/action-gh-release@") == 1
 
     rel_jobs = rel["jobs"]
     for jname in ("test", "build-windows-agent", "build-portal-bundle", "release-bundle", "docker-image"):
         assert jname in rel_jobs, f"Missing job {jname} in release.yml"
+
+    for job in rel_jobs.values():
+        for step in job.get("steps") or []:
+            uses = str(step.get("uses") or "")
+            if uses:
+                assert re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$", uses), f"Unpinned release action: {uses}"
+            if uses.startswith("actions/checkout@"):
+                assert (step.get("with") or {}).get("persist-credentials") is False
 
     assert rel_jobs["test"]["permissions"] == {"contents": "read"}
     assert rel_jobs["build-windows-agent"]["permissions"] == {"contents": "read"}
@@ -801,6 +819,7 @@ def test_phase2_ci_workflows_and_qr_static_audit():
     assert rel_jobs["release-bundle"]["permissions"] == {"contents": "write"}
     assert rel_jobs["docker-image"]["permissions"] == {"contents": "read", "packages": "write"}
     assert set(rel_jobs["release-bundle"]["needs"]) == {"build-portal-bundle", "build-windows-agent"}
+    assert set(rel_jobs["docker-image"]["needs"]) == {"build-portal-bundle", "build-windows-agent"}
 
     release_bundle_text = json.dumps(rel_jobs["release-bundle"]["steps"])
     for expected_asset in (

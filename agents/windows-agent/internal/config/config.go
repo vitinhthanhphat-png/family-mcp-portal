@@ -128,10 +128,26 @@ func Save(dataDir string, cfg AgentConfig) error {
 		return fmt.Errorf("marshal config: %w", err)
 	}
 	dst := ConfigPath(dataDir)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dataDir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write temp config: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	_ = os.Chmod(tmp, 0o600)
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("commit config: %w", err)
@@ -234,6 +250,12 @@ func validateURLWithSchemes(raw, plainScheme, tlsScheme string) (*url.URL, error
 	}
 	if u.User != nil {
 		return nil, fmt.Errorf("%w: embedded userinfo is not allowed", ErrInvalidURL)
+	}
+	if u.RawQuery != "" {
+		return nil, fmt.Errorf("%w: query parameters are not allowed", ErrInvalidURL)
+	}
+	if u.Fragment != "" {
+		return nil, fmt.Errorf("%w: url fragments are not allowed", ErrInvalidURL)
 	}
 	host := strings.TrimSpace(u.Hostname())
 	if host == "" {

@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable
 
 from app.config import Settings
 from app.db import Database
+from app.security import decrypt_or_legacy_plaintext
 
 
 @dataclass
@@ -21,10 +22,13 @@ class ToolContext:
     active_member: str = "chung"
     device_role: str = "shared"
     auth_scope: str = "sandbox"
+    memory_scope: str = "all_family"
+    memory_allowed_members: tuple[str, ...] = ()
     parental: Any = None
 
     def music_server_url(self) -> str:
-        override = self.db.get_setting("music_server_url", "").strip()
+        raw_override = self.db.get_setting("music_server_url", "").strip()
+        override = decrypt_or_legacy_plaintext(self.settings, raw_override) if raw_override else ""
         return (override or self.settings.music_server_url).rstrip("/")
 
 

@@ -340,4 +340,45 @@ func TestOfflineUsageQueueCap1440(t *testing.T) {
 	if u[0].Seq != 61 || u[len(u)-1].Seq != 1500 {
 		t.Fatalf("expected FIFO oldest eviction (seq 61..1500), got %d..%d", u[0].Seq, u[len(u)-1].Seq)
 	}
+	if u[0].BootID == "" {
+		t.Fatal("expected random per-boot boot_id populated on usage_delta")
+	}
+}
+
+func TestPairAndClient_BlockHTTPRedirectDowngrade_MED02(t *testing.T) {
+	var targetHit atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"agent_token":"fmp_ag_hijacked"}`))
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/agent/pair", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	// 1. Pair() MUST NOT follow HTTP 307 redirects!
+	if _, err := Pair(context.Background(), redirector.URL, protocol.PairRequest{PairingCode: "ABCD-EFGH"}); err == nil {
+		t.Fatal("MED-02 violation: Pair() followed redirect instead of rejecting!")
+	}
+	if targetHit.Load() {
+		t.Fatal("MED-02 violation: Pair() sent pairing_code to redirect target!")
+	}
+
+	// 2. Client's HTTP client MUST reject redirects with http.ErrUseLastResponse!
+	cli, err := NewClient(ClientConfig{
+		ServerURL:  redirector.URL,
+		AgentToken: "fmp_ag_redirect_test",
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	if cli.httpCli.CheckRedirect == nil {
+		t.Fatal("MED-02 violation: Client httpCli.CheckRedirect must be configured")
+	}
+	if err := cli.httpCli.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("MED-02 violation: expected http.ErrUseLastResponse, got %v", err)
+	}
 }

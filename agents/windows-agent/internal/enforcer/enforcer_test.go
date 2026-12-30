@@ -6,7 +6,9 @@ package enforcer
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/protocol"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/quota"
@@ -43,12 +45,37 @@ type fakeToast struct {
 }
 
 type fakeNotifier struct {
-	toasts []fakeToast
+	mu      sync.Mutex
+	toasts  []fakeToast
+	toastCh chan fakeToast
+	onCall  func()
+}
+
+func newFakeNotifier() *fakeNotifier {
+	return &fakeNotifier{toastCh: make(chan fakeToast, 16)}
 }
 
 func (f *fakeNotifier) Notify(title, message string, canRequestTime bool) error {
-	f.toasts = append(f.toasts, fakeToast{title: title, message: message, canRequestTime: canRequestTime})
+	if f.onCall != nil {
+		f.onCall()
+	}
+	item := fakeToast{title: title, message: message, canRequestTime: canRequestTime}
+	f.mu.Lock()
+	f.toasts = append(f.toasts, item)
+	f.mu.Unlock()
+	if f.toastCh != nil {
+		select {
+		case f.toastCh <- item:
+		default:
+		}
+	}
 	return nil
+}
+
+func (f *fakeNotifier) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.toasts)
 }
 
 func TestEnforcer_RejectsArbitraryShellCommands_SEC23(t *testing.T) {
@@ -74,7 +101,7 @@ func TestEnforcer_RejectsArbitraryShellCommands_SEC23(t *testing.T) {
 			t.Fatalf("case %d (%s): expected detail=unsupported_action, got %q", i, action, ack.Detail)
 		}
 	}
-	if len(pm.killedPIDs) != 0 || len(locker.disconnectedSessions) != 0 || len(notifier.toasts) != 0 {
+	if len(pm.killedPIDs) != 0 || len(locker.disconnectedSessions) != 0 || notifier.count() != 0 {
 		t.Fatal("rejected commands must have zero side effects")
 	}
 }
@@ -149,7 +176,7 @@ func TestEnforcer_LocksSessionOnQuotaExceededAndSleep(t *testing.T) {
 		hasSession: true,
 	}
 	locker := &fakeLocker{}
-	notifier := &fakeNotifier{}
+	notifier := newFakeNotifier()
 	enf := New(pm, locker, notifier, Hooks{})
 	now := int64(1798468200)
 
@@ -159,7 +186,7 @@ func TestEnforcer_LocksSessionOnQuotaExceededAndSleep(t *testing.T) {
 		WarnBeforeMinutes: 5,
 	}
 
-	// 1. 4 minutes remaining -> sends 5-minute warning toast, does NOT lock yet.
+	// 1. 4 minutes remaining -> sends 5-minute warning toast asynchronously, does NOT lock yet.
 	err := enf.ApplyEvaluation(quota.Evaluation{
 		DateLocal:        "2026-12-28",
 		EffectiveMode:    "free",
@@ -171,8 +198,13 @@ func TestEnforcer_LocksSessionOnQuotaExceededAndSleep(t *testing.T) {
 	if len(locker.disconnectedSessions) != 0 {
 		t.Fatal("must not lock while time remains")
 	}
-	if len(notifier.toasts) != 1 || !notifier.toasts[0].canRequestTime {
-		t.Fatalf("expected 5-min warning toast with request button, got %+v", notifier.toasts)
+	select {
+	case toast := <-notifier.toastCh:
+		if !toast.canRequestTime {
+			t.Fatalf("expected 5-min warning toast with request button, got %+v", toast)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for async 5-min warning toast")
 	}
 
 	// 2. Quota exhausted -> kills Minecraft.exe (NOT explorer.exe) and disconnects session 2!
@@ -227,4 +259,85 @@ func TestEnforcer_LockNowCommandAndReplayProtection(t *testing.T) {
 	if len(locker.disconnectedSessions) != 1 {
 		t.Fatalf("replayed command must not execute twice")
 	}
+}
+
+func TestEnforcer_LocksBeforeAsyncNotifyAndSkipsSession0_HIGH07_MED01(t *testing.T) {
+	var orderMu sync.Mutex
+	var events []string
+	blockNotify := make(chan struct{})
+	defer close(blockNotify)
+
+	pm := &fakeProcMgr{
+		procs: []winapi.ProcessInfo{
+			{PID: 4, SessionID: 1, Name: "game.exe"},
+			{PID: 200, SessionID: 0, Name: "game.exe"}, // Session 0 service: MUST NEVER be killed!
+			{PID: 300, SessionID: 1, Name: "game.exe"},
+		},
+		sessionID:  1,
+		hasSession: true,
+	}
+	locker := &orderTrackingLocker{
+		onLock: func(sid uint32) {
+			orderMu.Lock()
+			events = append(events, "lock")
+			orderMu.Unlock()
+		},
+	}
+	notifier := &fakeNotifier{
+		toastCh: make(chan fakeToast, 4),
+		onCall: func() {
+			orderMu.Lock()
+			events = append(events, "notify")
+			orderMu.Unlock()
+			<-blockNotify // Simulate completely hung UI notifier!
+		},
+	}
+	enf := New(pm, locker, notifier, Hooks{})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- enf.ApplyEvaluation(quota.Evaluation{
+			DateLocal:     "2026-12-28",
+			EffectiveMode: "quota_exceeded",
+			ReasonVI:      "Hết giờ hôm nay.",
+		}, &quota.Policy{
+			EnforcementMode: "hard",
+			BlockedApps:     []string{"game.exe"},
+		}, 1798468200)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ApplyEvaluation failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("HIGH-07 violation: hung notifier blocked ApplyEvaluation / LockActiveSession!")
+	}
+
+	// MED-01: Only PID 300 (Session 1) may be killed — never PID 4 or Session 0 PID 200!
+	if len(pm.killedPIDs) != 1 || pm.killedPIDs[0] != 300 {
+		t.Fatalf("MED-01 violation: expected only Session 1 PID 300 killed, got %v", pm.killedPIDs)
+	}
+
+	orderMu.Lock()
+	firstEvent := ""
+	if len(events) > 0 {
+		firstEvent = events[0]
+	}
+	orderMu.Unlock()
+	if firstEvent != "lock" {
+		t.Fatalf("HIGH-07 violation: expected lock before notify, got events=%v", events)
+	}
+}
+
+type orderTrackingLocker struct {
+	onLock func(uint32)
+}
+
+func (l *orderTrackingLocker) DisconnectSession(sid uint32) error {
+	if l.onLock != nil {
+		l.onLock(sid)
+	}
+	return nil
 }

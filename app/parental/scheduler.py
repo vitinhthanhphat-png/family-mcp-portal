@@ -44,8 +44,25 @@ class ParentalScheduler:
     async def _loop(self) -> None:
         while self._running:
             try:
-                await self.service.reconcile_all(tick_seconds=self.tick_seconds)
+                await asyncio.wait_for(
+                    self.service.reconcile_all(tick_seconds=self.tick_seconds),
+                    timeout=25.0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                logger.warning("Parental scheduler reconcile_all timed out after 25s")
+            except Exception as exc:
+                logger.warning("Parental scheduler reconcile_all failed: %s", redact_secrets(str(exc))[:160])
+
+            try:
                 await self.service.send_daily_report_if_due()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Parental scheduler daily report failed: %s", redact_secrets(str(exc))[:160])
+
+            try:
                 now_mono = time.monotonic()
                 if (now_mono - self._last_prune_mono) >= 6 * 3600:
                     self.service.store.prune_old_records(self.service.settings.parental_retention_days)
@@ -53,5 +70,6 @@ class ParentalScheduler:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("Parental scheduler tick failed: %s", redact_secrets(str(exc))[:160])
+                logger.warning("Parental scheduler prune failed: %s", redact_secrets(str(exc))[:160])
+
             await asyncio.sleep(self.tick_seconds)

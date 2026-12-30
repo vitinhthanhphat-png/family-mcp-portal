@@ -68,6 +68,12 @@ type ProcessManager interface {
 	ActiveConsoleSessionID() (uint32, bool)
 }
 
+// VerifiedProcessKiller optionally enforces PID/image/session verification before terminating
+// a process to defeat PID-reuse TOCTOU races and protect Session 0 services (MED-01).
+type VerifiedProcessKiller interface {
+	KillVerifiedProcess(pid uint32, expectedExe string, sessionID uint32) error
+}
+
 // ScreenLocker abstracts Windows session locking (WTSDisconnectSession).
 type ScreenLocker interface {
 	DisconnectSession(sessionID uint32) error
@@ -78,7 +84,7 @@ type Notifier interface {
 	Notify(title, message string, canRequestTime bool) error
 }
 
-// OSProcessManager implements ProcessManager using winapi LazyDLL bindings.
+// OSProcessManager implements ProcessManager and VerifiedProcessKiller using winapi LazyDLL bindings.
 type OSProcessManager struct{}
 
 func (OSProcessManager) ListProcesses() ([]winapi.ProcessInfo, error) {
@@ -87,6 +93,13 @@ func (OSProcessManager) ListProcesses() ([]winapi.ProcessInfo, error) {
 
 func (OSProcessManager) KillProcess(pid uint32) error {
 	return winapi.TerminatePID(pid)
+}
+
+func (OSProcessManager) KillVerifiedProcess(pid uint32, expectedExe string, sessionID uint32) error {
+	if IsProtectedProcess(expectedExe) {
+		return fmt.Errorf("%w: %s", ErrProtectedProcess, expectedExe)
+	}
+	return winapi.TerminateVerifiedPID(pid, expectedExe, sessionID)
 }
 
 func (OSProcessManager) ActiveConsoleSessionID() (uint32, bool) {
@@ -132,6 +145,7 @@ type Enforcer struct {
 	guard    *protocol.CommandGuard
 	hooks    Hooks
 	ownPID   uint32
+	toastSem chan struct{}
 
 	enforcementState string
 	lastWarnDate     string
@@ -158,6 +172,7 @@ func New(pm ProcessManager, locker ScreenLocker, notifier Notifier, hooks Hooks)
 		guard:            protocol.NewCommandGuard(protocol.DefaultCommandCacheCap),
 		hooks:            hooks,
 		ownPID:           uint32(os.Getpid()),
+		toastSem:         make(chan struct{}, 8),
 		enforcementState: "free",
 	}
 }
@@ -296,22 +311,10 @@ func (e *Enforcer) ExecuteCommand(_ context.Context, cmd protocol.CommandPayload
 		if msg == "" {
 			msg = "Vui lòng kiểm tra thời gian sử dụng máy tính."
 		}
-		if len(title) > 128 {
-			title = title[:128]
-		}
-		if len(msg) > 512 {
-			msg = msg[:512]
-		}
+		title = protocol.TruncateUTF8(title, 128)
+		msg = protocol.TruncateUTF8(msg, 512)
 		canReq := extractBoolParam(cmd.Params, "can_request_time")
-		if err := e.notifier.Notify(title, msg, canReq); err != nil {
-			return protocol.CommandAckPayload{
-				CmdID:     cmd.CmdID,
-				Action:    cmd.Action,
-				OK:        false,
-				AppliedAt: appliedAt,
-				Detail:    err.Error(),
-			}
-		}
+		e.notifyAsync(title, msg, canReq)
 		return protocol.CommandAckPayload{
 			CmdID:     cmd.CmdID,
 			Action:    cmd.Action,
@@ -368,12 +371,13 @@ func (e *Enforcer) KillAppByName(targetApp string) (int, error) {
 	}
 	killed := 0
 	for _, p := range procs {
-		if p.PID == 0 || p.PID == e.ownPID {
+		// MED-01: Never terminate PID 0/4, our own process, or any Session 0 system service.
+		if p.PID == 0 || p.PID == 4 || p.PID == e.ownPID || p.SessionID == 0 {
 			continue
 		}
 		name := protocol.SanitizeAppName(p.Name)
 		if name == target && !IsProtectedProcess(name) {
-			if err := e.procMgr.KillProcess(p.PID); err == nil {
+			if err := e.killProcessVerified(p.PID, name, p.SessionID); err == nil {
 				killed++
 			}
 		}
@@ -382,7 +386,7 @@ func (e *Enforcer) KillAppByName(targetApp string) (int, error) {
 }
 
 // KillBlockedApps terminates any running process matching blockedApps while strictly skipping
-// ProtectedSystemProcesses and policy allowedAlways executables.
+// ProtectedSystemProcesses, Session 0 services, and policy allowedAlways executables.
 func (e *Enforcer) KillBlockedApps(blockedApps, allowedAlways []string) (int, error) {
 	if len(blockedApps) == 0 {
 		return 0, nil
@@ -414,17 +418,25 @@ func (e *Enforcer) KillBlockedApps(blockedApps, allowedAlways []string) (int, er
 	}
 	killed := 0
 	for _, p := range procs {
-		if p.PID == 0 || p.PID == e.ownPID {
+		// MED-01: Never terminate PID 0/4, our own process, or any Session 0 system service.
+		if p.PID == 0 || p.PID == 4 || p.PID == e.ownPID || p.SessionID == 0 {
 			continue
 		}
 		name := protocol.SanitizeAppName(p.Name)
 		if _, match := blockedSet[name]; match && !IsProtectedProcess(name) {
-			if err := e.procMgr.KillProcess(p.PID); err == nil {
+			if err := e.killProcessVerified(p.PID, name, p.SessionID); err == nil {
 				killed++
 			}
 		}
 	}
 	return killed, nil
+}
+
+func (e *Enforcer) killProcessVerified(pid uint32, expectedExe string, sessionID uint32) error {
+	if vk, ok := e.procMgr.(VerifiedProcessKiller); ok {
+		return vk.KillVerifiedProcess(pid, expectedExe, sessionID)
+	}
+	return e.procMgr.KillProcess(pid)
 }
 
 // ApplyEvaluation enforces the computed PolicyEvaluation against the active Windows desktop.
@@ -476,7 +488,7 @@ func (e *Enforcer) ApplyEvaluation(eval quota.Evaluation, pol *quota.Policy, tru
 	switch eval.EffectiveMode {
 	case "locked", "sleep":
 		if mode == "soft_warn" {
-			_ = e.notifier.Notify("Family MCP", eval.ReasonVI, false)
+			e.notifyAsync("Family MCP", eval.ReasonVI, false)
 			return nil
 		}
 		if err := e.LockActiveSession(); err != nil && !errors.Is(err, ErrNoActiveSession) {
@@ -486,22 +498,24 @@ func (e *Enforcer) ApplyEvaluation(eval quota.Evaluation, pol *quota.Policy, tru
 
 	case "quota_exceeded":
 		if mode == "soft_warn" {
-			_ = e.notifier.Notify("Hết giờ sử dụng hôm nay", eval.ReasonVI, true)
+			e.notifyAsync("Hết giờ sử dụng hôm nay", eval.ReasonVI, true)
 			return nil
 		}
-		// Hard enforcement: close blocked entertainment apps and lock interactive session.
+		// Hard enforcement: close blocked entertainment apps, lock interactive session FIRST (HIGH-07),
+		// then dispatch toast asynchronously so a slow/blocked UI helper can NEVER delay locking.
 		if len(blockedApps) > 0 {
 			_, _ = e.KillBlockedApps(blockedApps, allowedAlways)
 		}
-		_ = e.notifier.Notify("Hết giờ sử dụng hôm nay", eval.ReasonVI, true)
-		if err := e.LockActiveSession(); err != nil && !errors.Is(err, ErrNoActiveSession) {
-			return err
+		lockErr := e.LockActiveSession()
+		e.notifyAsync("Hết giờ sử dụng hôm nay", eval.ReasonVI, true)
+		if lockErr != nil && !errors.Is(lockErr, ErrNoActiveSession) {
+			return lockErr
 		}
 		return nil
 
 	case "study":
 		if mode == "soft_warn" {
-			_ = e.notifier.Notify("Chế độ Giờ học", eval.ReasonVI, false)
+			e.notifyAsync("Chế độ Giờ học", eval.ReasonVI, false)
 			return nil
 		}
 		if len(blockedApps) > 0 {
@@ -510,6 +524,22 @@ func (e *Enforcer) ApplyEvaluation(eval quota.Evaluation, pol *quota.Policy, tru
 		return nil
 	}
 	return nil
+}
+
+// notifyAsync dispatches toast notifications without ever blocking enforcement or WS loops (HIGH-07).
+func (e *Enforcer) notifyAsync(title, message string, canRequestTime bool) {
+	if e.notifier == nil {
+		return
+	}
+	select {
+	case e.toastSem <- struct{}{}:
+		go func() {
+			defer func() { <-e.toastSem }()
+			_ = e.notifier.Notify(title, message, canRequestTime)
+		}()
+	default:
+		// Bounded concurrency guard: drop redundant toast if notifier workers are saturated.
+	}
 }
 
 func (e *Enforcer) maybeSendQuotaWarnings(remainingSec int, warnBeforeMin int) {
@@ -527,13 +557,13 @@ func (e *Enforcer) maybeSendQuotaWarnings(remainingSec int, warnBeforeMin int) {
 	e.mu.Unlock()
 
 	if send1 {
-		_ = e.notifier.Notify(
+		e.notifyAsync(
 			"Sắp hết giờ (còn 1 phút)",
 			"Máy tính sẽ khóa sau 1 phút. Hãy lưu bài làm hoặc bấm Xin thêm 15 phút.",
 			true,
 		)
 	} else if send5 {
-		_ = e.notifier.Notify(
+		e.notifyAsync(
 			fmt.Sprintf("Sắp hết giờ (còn %d phút)", warnBeforeMin),
 			fmt.Sprintf("Còn %d phút sử dụng hôm nay. Bé có thể bấm Xin thêm 15 phút nếu cần.", warnBeforeMin),
 			true,

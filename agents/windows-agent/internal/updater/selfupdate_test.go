@@ -86,3 +86,60 @@ func TestStageAndReplace_SuccessAndSelfTestAbort(t *testing.T) {
 		t.Fatal("CleanupOldBinary did not remove .old")
 	}
 }
+
+func TestStageAndReplace_RejectsExternalPathAndDowngrade_HIGH06(t *testing.T) {
+	installDir := t.TempDir()
+	externalDir := t.TempDir()
+
+	curPath := filepath.Join(installDir, "fmp-agent.exe")
+	extCand := filepath.Join(externalDir, "fmp-agent.new.exe")
+	inDirCand := filepath.Join(installDir, "fmp-agent.new.exe")
+	payload := []byte("candidate-v0.4.0")
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	if err := os.WriteFile(curPath, []byte("cur-v0.3.0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extCand, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inDirCand, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	noopTest := func(context.Context, string) error { return nil }
+
+	// 1. External %TEMP% candidate MUST be rejected!
+	if err := StageAndReplaceWithOptions(context.Background(), curPath, extCand, hexSum, UpdateOptions{
+		CurrentVersion:   "0.3.0",
+		CandidateVersion: "0.4.0",
+		SelfTestFn:       noopTest,
+	}); !errors.Is(err, ErrUnsafeCandidatePath) {
+		t.Fatalf("HIGH-06: expected ErrUnsafeCandidatePath for external dir, got: %v", err)
+	}
+
+	// 2. Downgrade (0.2.9 < 0.3.0) and same-version (0.3.0 == 0.3.0) MUST be rejected!
+	for _, badVer := range []string{"0.2.9", "0.3.0", "0.3.0-dev", "not-semver"} {
+		err := StageAndReplaceWithOptions(context.Background(), curPath, inDirCand, hexSum, UpdateOptions{
+			CurrentVersion:   "0.3.0",
+			CandidateVersion: badVer,
+			SelfTestFn:       noopTest,
+		})
+		if !errors.Is(err, ErrVersionDowngrade) {
+			t.Errorf("HIGH-06: expected ErrVersionDowngrade for candidate=%q vs current=0.3.0, got: %v", badVer, err)
+		}
+	}
+
+	// 3. Strictly newer semver inside installDir succeeds (e.g. 0.3.0-dev -> 0.3.0 -> 0.3.1)!
+	if cmp, err := CompareSemver("0.3.0", "0.3.0-dev"); err != nil || cmp <= 0 {
+		t.Fatalf("expected 0.3.0 > 0.3.0-dev, got cmp=%d err=%v", cmp, err)
+	}
+	if err := StageAndReplaceWithOptions(context.Background(), curPath, inDirCand, hexSum, UpdateOptions{
+		CurrentVersion:   "0.3.0",
+		CandidateVersion: "0.4.0",
+		SelfTestFn:       noopTest,
+	}); err != nil {
+		t.Fatalf("expected valid upgrade inside installDir to succeed, got: %v", err)
+	}
+}

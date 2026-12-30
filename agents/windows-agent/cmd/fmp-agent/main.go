@@ -17,6 +17,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/clock"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/config"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/enforcer"
+	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/ipc"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/protocol"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/quota"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/service"
@@ -45,9 +47,10 @@ func main() {
 		modeSelfTest  = flag.Bool("selftest", false, "Run deterministic self-test and exit")
 		modeVersion   = flag.Bool("version", false, "Print version information and exit")
 
-		flagServer  = flag.String("server", "", "Portal base URL for --pair (https:// for public hosts; http:// allowed on RFC1918 LAN)")
-		flagCode    = flag.String("code", "", "8-character pairing code from Family MCP Portal (e.g. A7K9-M2X4)")
-		flagDataDir = flag.String("data-dir", "", "Override state directory (default C:\\ProgramData\\FamilyMCP)")
+		flagServer    = flag.String("server", "", "Portal base URL for --pair (https:// for public hosts; http:// allowed on RFC1918 LAN)")
+		flagCode      = flag.String("code", "", "8-character pairing code from Family MCP Portal (e.g. A7K9-M2X4)")
+		flagCodeStdin = flag.Bool("code-stdin", false, "Read pairing code from stdin (prevents exposing code in process command line)")
+		flagDataDir   = flag.String("data-dir", "", "Override state directory (default C:\\ProgramData\\FamilyMCP)")
 	)
 	flag.Parse()
 
@@ -69,7 +72,16 @@ func main() {
 
 	switch {
 	case *modePair:
-		if err := runPair(dataDir, *flagServer, *flagCode); err != nil {
+		pairingCode := *flagCode
+		if *flagCodeStdin {
+			rawCode, err := io.ReadAll(io.LimitReader(os.Stdin, 256))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "pair failed: read --code-stdin: %v\n", err)
+				os.Exit(1)
+			}
+			pairingCode = strings.TrimSpace(string(rawCode))
+		}
+		if err := runPair(dataDir, *flagServer, pairingCode); err != nil {
 			fmt.Fprintf(os.Stderr, "pair failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -110,7 +122,7 @@ func runPair(dataDir, serverURL, pairingCode string) error {
 	serverURL = strings.TrimSpace(serverURL)
 	pairingCode = strings.TrimSpace(pairingCode)
 	if serverURL == "" || pairingCode == "" {
-		return errors.New("--server and --code are required for --pair")
+		return errors.New("--server and (--code or --code-stdin) are required for --pair")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -142,6 +154,7 @@ func runPair(dataDir, serverURL, pairingCode string) error {
 	if err := storage.SaveCredentials(dataDir, storage.Credentials{AgentToken: resp.AgentToken}); err != nil {
 		return fmt.Errorf("seal credentials via DPAPI: %w", err)
 	}
+	storage.HardenDataDir(dataDir)
 
 	fmt.Printf("Paired successfully! endpoint_id=%s child_id=%s data_dir=%s\n", resp.EndpointID, resp.ChildID, dataDir)
 	return nil
@@ -149,12 +162,18 @@ func runPair(dataDir, serverURL, pairingCode string) error {
 
 // runSelfTest verifies core cryptographic, policy, anti-rollback, and SEC-22/23 invariants offline.
 func runSelfTest() error {
-	// 1. SEC-22: Public plaintext URL MUST be rejected; LAN URL allowed.
+	// 1. SEC-22: Public plaintext URL MUST be rejected; LAN URL allowed; query/fragment rejected.
 	if _, err := config.ValidateServerURL("http://public.example.com"); !errors.Is(err, config.ErrTLSRequired) {
 		return errors.New("SEC-22 check failed: public http:// was not rejected")
 	}
+	if _, err := config.ValidateServerURL("https://portal.example.com?leak=1"); !errors.Is(err, config.ErrInvalidURL) {
+		return errors.New("MED-02 check failed: query string URL was not rejected")
+	}
 	if _, err := config.ValidateServerURL("http://192.168.1.10:8080"); err != nil {
 		return fmt.Errorf("SEC-22 LAN check failed: %w", err)
+	}
+	if strings.Contains(ipc.PipeDACL, "GRGW") {
+		return errors.New("CRIT-02 check failed: PipeDACL must not grant GRGW")
 	}
 
 	// 2. SEC-23: Closed action enum & protected system process allowlist.

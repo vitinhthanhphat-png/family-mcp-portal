@@ -11,3 +11,16 @@ import "os"
 func MoveReplace(src, dst string) error {
 	return os.Rename(src, dst)
 }
+
+// ResetInstalledBinaryACL is a no-op on non-Windows hosts.
+func ResetInstalledBinaryACL(string) error {
+	return nil
+}
+
+func isSymlinkOrReparse(path string) bool {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeSymlink != 0
+}

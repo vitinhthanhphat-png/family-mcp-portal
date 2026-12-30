@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import time
 from typing import Any
@@ -22,7 +23,7 @@ from app.parental.models import (
     validate_service_list,
 )
 from app.parental.notifications.telegram import TelegramParentBot
-from app.parental.policy_engine import evaluate_child_policy, local_date_str, resolve_timezone
+from app.parental.policy_engine import evaluate_child_policy, local_date_str, parse_utc_iso, resolve_timezone
 from app.parental.store import ParentalStore
 from app.security import (
     AuthRateLimiter,
@@ -37,6 +38,14 @@ from app.security import (
 )
 
 logger = logging.getLogger("family_mcp.parental.service")
+
+MODE_STRICTNESS_RANK: dict[str, int] = {
+    "free": 0,
+    "study": 1,
+    "quota_exceeded": 2,
+    "sleep": 3,
+    "locked": 4,
+}
 
 
 class ParentalService:
@@ -67,9 +76,10 @@ class ParentalService:
         self._pin_short_limiter = AuthRateLimiter(max_failures=3, window_seconds=900, lockout_seconds=300)
         self._pin_long_limiter = AuthRateLimiter(max_failures=5, window_seconds=1800, lockout_seconds=1800)
         self._used_totp_steps: dict[int, float] = {}
+        self._last_pushed_mode: dict[str, str] = {}
 
     # ----- Lookup & Policy Evaluation -----
-    def resolve_child(self, query: str) -> dict[str, Any] | None:
+    def resolve_child(self, query: str, *, exact_only: bool = False) -> dict[str, Any] | None:
         cleaned = (query or "").strip()
         if not cleaned:
             return None
@@ -83,16 +93,27 @@ class ParentalService:
         for ch in self.store.list_children():
             if norm == ch["slug"] or norm == remove_diacritics(ch["display_name"]).lower():
                 return ch
+        if exact_only:
+            return None
         for ch in self.store.list_children():
             if norm in ch["slug"] or norm in remove_diacritics(ch["display_name"]).lower():
                 return ch
         return None
 
-    def evaluate_child(self, child_id: str, now_utc: dt.datetime | None = None) -> PolicyEvaluation:
+    def evaluate_child(
+        self,
+        child_id: str,
+        now_utc: dt.datetime | None = None,
+        *,
+        policy_override_id: str = "",
+    ) -> PolicyEvaluation:
         child = self.store.get_child(child_id)
         if not child:
             raise ValueError("Không tìm thấy hồ sơ bé.")
-        policy = self.store.get_policy(child["active_policy_id"]) if child.get("active_policy_id") else None
+        pol_id = (policy_override_id or "").strip() or str(child.get("active_policy_id") or "")
+        policy = self.store.get_policy(pol_id) if pol_id else None
+        if policy is None and policy_override_id and child.get("active_policy_id"):
+            policy = self.store.get_policy(child["active_policy_id"])
         schedules = list(policy["schedules"]) if policy else []
         d_local = local_date_str(now_utc=now_utc, tz_name=self.settings.tz)
         usage = self.store.get_child_usage_today(child_id, d_local)
@@ -132,6 +153,7 @@ class ParentalService:
     def setup_parent_totp(self) -> dict[str, Any]:
         secret = generate_totp_secret()
         self.db.set_setting("parental_totp_secret_enc", encrypt_stored_secret(self.settings, secret))
+        self.db.set_setting("parental_last_totp_step", "")
         self._used_totp_steps.clear()
         audit_log("parental_totp_rotated")
         otpauth = f"otpauth://totp/FamilyMCP:Parent?secret={secret}&issuer=FamilyMCP"
@@ -142,6 +164,63 @@ class ParentalService:
         stale = [s for s, ts in self._used_totp_steps.items() if ts < cutoff]
         for s in stale:
             self._used_totp_steps.pop(s, None)
+
+    def _load_persisted_lockouts(self) -> dict[str, float]:
+        raw = self.db.get_setting("parental_pin_lockouts_json", "").strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        now_wall = time.time()
+        out: dict[str, float] = {}
+        for k, v in parsed.items():
+            try:
+                until = float(v)
+            except (TypeError, ValueError):
+                continue
+            if until > now_wall:
+                out[str(k)[:80]] = until
+        return out
+
+    def _save_persisted_lockouts(self, lockouts: dict[str, float]) -> None:
+        now_wall = time.time()
+        cleaned = {k: v for k, v in lockouts.items() if v > now_wall}
+        if len(cleaned) > 128:
+            top = sorted(cleaned.items(), key=lambda kv: kv[1], reverse=True)[:128]
+            cleaned = dict(top)
+        self.db.set_setting("parental_pin_lockouts_json", json.dumps(cleaned, separators=(",", ":")))
+
+    def _record_pin_failure_state(self, dev_key: str, glob_key: str) -> int:
+        lock_short = max(
+            self._pin_short_limiter.record_failure(dev_key),
+            self._pin_short_limiter.record_failure(glob_key),
+        )
+        lock_long = max(
+            self._pin_long_limiter.record_failure(dev_key),
+            self._pin_long_limiter.record_failure(glob_key),
+        )
+        lock_secs = max(lock_short, lock_long)
+        if lock_secs > 0:
+            lockouts = self._load_persisted_lockouts()
+            until = time.time() + lock_secs
+            lockouts[dev_key] = max(lockouts.get(dev_key, 0.0), until)
+            lockouts[glob_key] = max(lockouts.get(glob_key, 0.0), until)
+            self._save_persisted_lockouts(lockouts)
+        return lock_secs
+
+    def _reset_pin_failure_state(self, dev_key: str, glob_key: str) -> None:
+        for limiter in (self._pin_short_limiter, self._pin_long_limiter):
+            limiter.reset(dev_key)
+            limiter.reset(glob_key)
+        lockouts = self._load_persisted_lockouts()
+        if dev_key in lockouts or glob_key in lockouts:
+            lockouts.pop(dev_key, None)
+            lockouts.pop(glob_key, None)
+            self._save_persisted_lockouts(lockouts)
 
     async def verify_parent_code(
         self,
@@ -157,6 +236,16 @@ class ParentalService:
         """
         dev_key = f"pin:device:{device_id}"
         glob_key = "pin:global"
+
+        # Check persisted lockouts (survives container/process restart — MED-07)
+        persisted_lockouts = self._load_persisted_lockouts()
+        now_wall = time.time()
+        for k in (dev_key, glob_key):
+            until = persisted_lockouts.get(k, 0.0)
+            if until > now_wall:
+                rem = max(1, int(until - now_wall))
+                return False, f"Xác thực phụ huynh đang tạm khóa {rem} giây do nhập sai nhiều lần."
+
         for limiter in (self._pin_long_limiter, self._pin_short_limiter):
             for k in (dev_key, glob_key):
                 rem = limiter.check_locked(k)
@@ -174,33 +263,27 @@ class ParentalService:
             matched_step = verify_totp_code(secret, cleaned, now_ts=now_ts, window=1)
             if matched_step is not None:
                 self._prune_used_totp()
-                if matched_step in self._used_totp_steps:
+                raw_last_step = self.db.get_setting("parental_last_totp_step", "").strip()
+                persisted_step = int(raw_last_step) if raw_last_step.isdigit() else -1
+                if matched_step in self._used_totp_steps or matched_step <= persisted_step:
+                    lock_secs = self._record_pin_failure_state(dev_key, glob_key)
+                    audit_log("parental_totp_replayed", device_id=device_id, is_voice=is_voice, locked=bool(lock_secs))
                     return False, "Mã TOTP này đã được sử dụng. Hãy đợi mã 6 số tiếp theo."
                 self._used_totp_steps[matched_step] = time.time()
-                for limiter in (self._pin_short_limiter, self._pin_long_limiter):
-                    limiter.reset(dev_key)
-                    limiter.reset(glob_key)
+                self.db.set_setting("parental_last_totp_step", str(matched_step))
+                self._reset_pin_failure_state(dev_key, glob_key)
                 return True, "totp"
 
         # 2. Try local scrypt PIN (disabled on voice unless ALLOW_VOICE_PIN=1)
         stored_pin = self.db.get_setting("parental_pin_hash", "").strip()
         if stored_pin and (not is_voice or self.settings.allow_voice_pin):
             if verify_parent_pin(cleaned, stored_pin):
-                for limiter in (self._pin_short_limiter, self._pin_long_limiter):
-                    limiter.reset(dev_key)
-                    limiter.reset(glob_key)
+                self._reset_pin_failure_state(dev_key, glob_key)
                 return True, "pin"
 
         # Failure: record on both short (3->5m) and long (5->30m) limiters
-        lock_short = max(
-            self._pin_short_limiter.record_failure(dev_key),
-            self._pin_short_limiter.record_failure(glob_key),
-        )
-        lock_long = max(
-            self._pin_long_limiter.record_failure(dev_key),
-            self._pin_long_limiter.record_failure(glob_key),
-        )
-        locked = bool(lock_short or lock_long)
+        lock_secs = self._record_pin_failure_state(dev_key, glob_key)
+        locked = bool(lock_secs)
         audit_log("parental_pin_failed", device_id=device_id, is_voice=is_voice, locked=locked)
         self.store.log_event(
             event_type="pin_failed",
@@ -218,7 +301,11 @@ class ParentalService:
             return False, "Nhập sai mã xác thực quá số lần cho phép — đã tạm khóa và báo Telegram ba mẹ."
         return False, "Mã xác thực phụ huynh không đúng."
 
-    def _resolve_child_policy_version(self, child_id: str) -> int:
+    def _resolve_child_policy_version(self, child_id: str, policy_override_id: str = "") -> int:
+        if policy_override_id:
+            pol_ov = self.store.get_policy(policy_override_id)
+            if pol_ov:
+                return int(pol_ov["version"])
         child = self.store.get_child(child_id)
         if not child or not child.get("active_policy_id"):
             return 1
@@ -241,6 +328,7 @@ class ParentalService:
         duration_minutes: int | None = None,
         actor: str = "portal",
         notify_shared_undo: bool = False,
+        enforce_monotonic: bool = False,
     ) -> dict[str, Any]:
         child = self.store.get_child(child_id)
         if not child:
@@ -249,11 +337,42 @@ class ParentalService:
         if clean_mode not in ("", "study", "sleep", "locked", "free"):
             raise ValueError("Chế độ phải là: study, sleep, locked, free hoặc rỗng (tự động theo lịch).")
 
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        prev_state = {
+            "is_paused": bool(child.get("is_paused", False)),
+            "pause_until": str(child.get("pause_until") or ""),
+            "manual_mode": str(child.get("manual_mode") or ""),
+            "manual_mode_until": str(child.get("manual_mode_until") or ""),
+        }
+        cur_ev = self.evaluate_child(child_id, now_utc=now_utc)
+
         until_iso = ""
+        new_until_dt: dt.datetime | None = None
         if duration_minutes is not None and int(duration_minutes) > 0:
-            until_iso = (
-                dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=max(1, min(720, int(duration_minutes))))
-            ).isoformat(timespec="seconds")
+            new_until_dt = now_utc + dt.timedelta(minutes=max(1, min(720, int(duration_minutes))))
+            until_iso = new_until_dt.isoformat(timespec="seconds")
+
+        if enforce_monotonic:
+            target_rank = MODE_STRICTNESS_RANK.get(clean_mode, -1)
+            cur_rank = MODE_STRICTNESS_RANK.get(cur_ev.effective_mode, 0)
+            if target_rank < cur_rank:
+                raise ValueError(
+                    f"Không thể hạ mức khóa từ '{cur_ev.effective_mode}' xuống '{clean_mode or 'auto'}' qua lệnh thoại không xác thực."
+                )
+            if new_until_dt is not None and cur_ev.effective_mode in ("locked", "sleep"):
+                active_expiries: list[dt.datetime | None] = []
+                if child.get("is_paused"):
+                    p_exp = parse_utc_iso(child.get("pause_until"))
+                    if p_exp is None or p_exp > now_utc:
+                        active_expiries.append(p_exp)
+                if str(child.get("manual_mode") or "").strip().lower() in ("locked", "sleep"):
+                    m_exp = parse_utc_iso(child.get("manual_mode_until"))
+                    if m_exp is None or m_exp > now_utc:
+                        active_expiries.append(m_exp)
+                if not active_expiries or any(exp is None or exp > new_until_dt for exp in active_expiries):
+                    raise ValueError(
+                        "Không thể rút ngắn thời hạn khóa/giờ ngủ đang hoạt động qua lệnh thoại không xác thực."
+                    )
 
         is_paused = clean_mode == "locked"
         updated = self.store.update_child(
@@ -278,16 +397,65 @@ class ParentalService:
             unlock_until_iso=until_iso if clean_mode == "free" else "",
         )
 
+        undo_id = ""
         if notify_shared_undo and clean_mode in ("locked", "study", "sleep") and self.telegram.is_ready():
+            undo_id = self.store.create_undo_token(child_id, prev_state, ttl_seconds=300, now_utc=now_utc)
             await self.telegram.send_message(
                 f"ℹ️ Loa dùng chung vừa bật chế độ '{clean_mode}' cho {updated['display_name']} (tác nhân: {actor}).",
-                reply_markup={"inline_keyboard": [[{"text": "↩️ Hoàn tác ngay", "callback_data": f"undo:{child_id}"}]]},
+                reply_markup={"inline_keyboard": [[{"text": "↩️ Hoàn tác ngay", "callback_data": f"undo:{undo_id}"}]]},
             )
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "child_id": child_id,
             "child_name": updated["display_name"],
             "mode": clean_mode or "auto",
+            "evaluation": enforced["evaluation"],
+            "enforced": enforced["results"],
+        }
+        if undo_id:
+            out["undo_id"] = undo_id
+        return out
+
+    async def apply_undo_token(self, undo_id: str, actor: str = "telegram") -> dict[str, Any]:
+        """Atomically consume a single-use undo token and restore the exact prior child lock/mode state."""
+        consumed = self.store.consume_undo_token_atomic(undo_id)
+        if not consumed:
+            raise ValueError("Mã hoàn tác không hợp lệ, đã sử dụng hoặc đã hết hạn.")
+        child_id = str(consumed["child_id"])
+        prev = consumed.get("prev_state") or {}
+        child = self.store.get_child(child_id)
+        if not child:
+            raise ValueError("Không tìm thấy hồ sơ bé để hoàn tác.")
+        updated = self.store.update_child(
+            child_id,
+            is_paused=bool(prev.get("is_paused", False)),
+            pause_until=str(prev.get("pause_until") or ""),
+            manual_mode=str(prev.get("manual_mode") or ""),
+            manual_mode_until=str(prev.get("manual_mode_until") or ""),
+        )
+        assert updated is not None
+        self.store.log_event(
+            child_id=child_id,
+            event_type="mode_undone",
+            severity="info",
+            actor=actor,
+            summary=f"Hoàn tác trạng thái trước đó cho '{updated['display_name']}' (bởi {actor}).",
+        )
+        audit_log("parental_mode_undone", child_id=child_id, undo_id=undo_id, actor=actor)
+        enforced = await self.reconcile_child(
+            child_id,
+            unlock_until_iso=updated["manual_mode_until"] if updated["manual_mode"] == "free" else "",
+        )
+        return {
+            "ok": True,
+            "child_id": child_id,
+            "child_name": updated["display_name"],
+            "restored_state": {
+                "is_paused": updated["is_paused"],
+                "pause_until": updated["pause_until"],
+                "manual_mode": updated["manual_mode"],
+                "manual_mode_until": updated["manual_mode_until"],
+            },
             "evaluation": enforced["evaluation"],
             "enforced": enforced["results"],
         }
@@ -531,30 +699,43 @@ class ParentalService:
         unlock_until_iso: str = "",
     ) -> dict[str, Any]:
         ev = self.evaluate_child(child_id, now_utc=now_utc)
-        pol_ver = self._resolve_child_policy_version(child_id)
         endpoints = self.store.list_endpoints(child_id=child_id)
         results: list[dict[str, Any]] = []
         block_all_ids: list[str] = []
 
-        # Collect block-all endpoints across ALL children so managed AdGuard block stays globally accurate
+        # Collect block-all endpoints across ALL children (honoring endpoint policy overrides)
         for ch in self.store.list_children():
             ch_ev = ev if ch["id"] == child_id else self.evaluate_child(ch["id"], now_utc=now_utc)
-            if ch_ev.network_action == "block_all":
-                for ep in self.store.list_endpoints(child_id=ch["id"]):
+            for ep in self.store.list_endpoints(child_id=ch["id"]):
+                ep_ov = str(ep.get("policy_override_id") or "")
+                ep_ev = (
+                    self.evaluate_child(ch["id"], now_utc=now_utc, policy_override_id=ep_ov)
+                    if ep_ov
+                    else ch_ev
+                )
+                if ep_ev.network_action == "block_all":
                     block_all_ids.append(ep["id"])
 
         for ep in endpoints:
-            r_ag = await self.adguard.sync_endpoint(ep, ev)
+            ep_ov = str(ep.get("policy_override_id") or "")
+            ep_ev = (
+                self.evaluate_child(child_id, now_utc=now_utc, policy_override_id=ep_ov)
+                if ep_ov
+                else ev
+            )
+            pol_ver = self._resolve_child_policy_version(child_id, policy_override_id=ep_ov)
+            r_ag = await self.adguard.sync_endpoint(ep, ep_ev)
             res_item: dict[str, Any] = {"endpoint_id": ep["id"], "adguard": r_ag}
             if push_agents and self.agent_hub.is_online(ep["id"]):
                 res_item["agent"] = await self.agent_push.enforce_endpoint(
                     ep,
-                    ev,
+                    ep_ev,
                     policy_version=pol_ver,
                     unlock_until_iso=unlock_until_iso,
                 )
+                self._last_pushed_mode[ep["id"]] = ep_ev.effective_mode
             if enforce_adb_actions and ep["platform"] == "android_tv_adb" and ep.get("lan_ip"):
-                if ev.effective_mode in ("locked", "sleep", "quota_exceeded"):
+                if ep_ev.effective_mode in ("locked", "sleep", "quota_exceeded"):
                     try:
                         r_adb = await self.adb.sleep_tv(
                             ep["lan_ip"], ep["adb_port"], DEFAULT_TV_ENTERTAINMENT_PACKAGES
@@ -564,7 +745,7 @@ class ParentalService:
                             self.store.update_endpoint(ep["id"], last_state="locked", last_seen_at=utc_now_iso())
                     except ValueError as exc:
                         res_item["adb"] = {"ok": False, "detail": str(exc)}
-                elif ev.effective_mode == "study":
+                elif ep_ev.effective_mode == "study":
                     stopped_any = False
                     for pkg in DEFAULT_TV_ENTERTAINMENT_PACKAGES:
                         try:
@@ -587,57 +768,82 @@ class ParentalService:
         synced = 0
 
         for ch in children:
-            ev = self.evaluate_child(ch["id"], now_utc=now_utc)
-            pol_ver = self._resolve_child_policy_version(ch["id"])
-            if ev.network_action == "block_all":
-                for ep in self.store.list_endpoints(child_id=ch["id"]):
-                    block_all_ids.append(ep["id"])
+            try:
+                base_ev = self.evaluate_child(ch["id"], now_utc=now_utc)
+                endpoints = self.store.list_endpoints(child_id=ch["id"])
+            except Exception as exc:
+                logger.warning("Reconcile child %s failed: %s", ch.get("id"), redact_secrets(str(exc))[:140])
+                continue
 
-            for ep in self.store.list_endpoints(child_id=ch["id"]):
-                await self.adguard.sync_endpoint(ep, ev)
-                synced += 1
-                if self.agent_hub.is_online(ep["id"]):
-                    if (
-                        ev.effective_mode in ("locked", "sleep", "quota_exceeded")
-                        or int(ep.get("last_policy_version") or 0) != pol_ver
-                    ):
-                        await self.agent_push.enforce_endpoint(ep, ev, policy_version=pol_ver)
-                if ep["platform"] == "android_tv_adb" and ep.get("lan_ip") and self.adb.is_available():
-                    try:
-                        probe = await self.adb.probe_state(ep["lan_ip"], ep["adb_port"])
-                    except ValueError:
-                        continue
-                    if probe.get("ok"):
-                        awake = bool(probe.get("awake"))
-                        fg = str(probe.get("foreground_package") or "")
-                        self.store.update_endpoint(
-                            ep["id"],
-                            last_state="online" if awake else "offline",
-                            last_seen_at=utc_now_iso(),
-                            last_foreground_app=fg,
-                        )
-                        if awake and ev.effective_mode in ("locked", "sleep", "quota_exceeded"):
-                            await self.adb.sleep_tv(ep["lan_ip"], ep["adb_port"], DEFAULT_TV_ENTERTAINMENT_PACKAGES)
-                            self.store.log_event(
-                                child_id=ch["id"],
-                                endpoint_id=ep["id"],
-                                event_type="adb_enforce_relock",
-                                severity="warn",
-                                actor="scheduler",
-                                summary=f"TV '{ep['name']}' bật lại trong lúc khóa ({ev.effective_mode}) — đã tự khóa lại.",
+            for ep in endpoints:
+                try:
+                    ep_ov = str(ep.get("policy_override_id") or "")
+                    ev = (
+                        self.evaluate_child(ch["id"], now_utc=now_utc, policy_override_id=ep_ov)
+                        if ep_ov
+                        else base_ev
+                    )
+                    pol_ver = self._resolve_child_policy_version(ch["id"], policy_override_id=ep_ov)
+                    if ev.network_action == "block_all":
+                        block_all_ids.append(ep["id"])
+
+                    await self.adguard.sync_endpoint(ep, ev)
+                    synced += 1
+
+                    if self.agent_hub.is_online(ep["id"]):
+                        mode_changed = self._last_pushed_mode.get(ep["id"]) != ev.effective_mode
+                        if (
+                            mode_changed
+                            or ev.effective_mode in ("locked", "sleep", "quota_exceeded")
+                            or int(ep.get("last_policy_version") or 0) != pol_ver
+                        ):
+                            await self.agent_push.enforce_endpoint(ep, ev, policy_version=pol_ver)
+                            self._last_pushed_mode[ep["id"]] = ev.effective_mode
+                    else:
+                        self._last_pushed_mode.pop(ep["id"], None)
+
+                    if ep["platform"] == "android_tv_adb" and ep.get("lan_ip") and self.adb.is_available():
+                        try:
+                            probe = await self.adb.probe_state(ep["lan_ip"], ep["adb_port"])
+                        except ValueError:
+                            continue
+                        if probe.get("ok"):
+                            awake = bool(probe.get("awake"))
+                            fg = str(probe.get("foreground_package") or "")
+                            self.store.update_endpoint(
+                                ep["id"],
+                                last_state="online" if awake else "offline",
+                                last_seen_at=utc_now_iso(),
+                                last_foreground_app=fg,
                             )
-                        elif awake and fg:
-                            self.store.record_usage_delta(
-                                child_id=ch["id"],
-                                endpoint_id=ep["id"],
-                                date_local=d_local,
-                                active_delta_sec=tick_seconds,
-                                app_deltas={fg: tick_seconds},
-                                source_kind="adb",
-                            )
-                            if ev.effective_mode == "study" and fg in DEFAULT_TV_ENTERTAINMENT_PACKAGES:
-                                await self.adb.force_stop(ep["lan_ip"], ep["adb_port"], fg)
-                                await self.adb.go_home(ep["lan_ip"], ep["adb_port"])
+                            if awake and ev.effective_mode in ("locked", "sleep", "quota_exceeded"):
+                                await self.adb.sleep_tv(ep["lan_ip"], ep["adb_port"], DEFAULT_TV_ENTERTAINMENT_PACKAGES)
+                                self.store.log_event(
+                                    child_id=ch["id"],
+                                    endpoint_id=ep["id"],
+                                    event_type="adb_enforce_relock",
+                                    severity="warn",
+                                    actor="scheduler",
+                                    summary=f"TV '{ep['name']}' bật lại trong lúc khóa ({ev.effective_mode}) — đã tự khóa lại.",
+                                )
+                            elif awake and fg:
+                                self.store.record_usage_delta(
+                                    child_id=ch["id"],
+                                    endpoint_id=ep["id"],
+                                    date_local=d_local,
+                                    active_delta_sec=tick_seconds,
+                                    app_deltas={fg: tick_seconds},
+                                    source_kind="adb",
+                                )
+                                if ev.effective_mode == "study" and fg in DEFAULT_TV_ENTERTAINMENT_PACKAGES:
+                                    await self.adb.force_stop(ep["lan_ip"], ep["adb_port"], fg)
+                                    await self.adb.go_home(ep["lan_ip"], ep["adb_port"])
+                except Exception as exc:
+                    logger.warning(
+                        "Reconcile endpoint %s failed: %s",
+                        ep.get("id"),
+                        redact_secrets(str(exc))[:140],
+                    )
 
         await self.adguard.sync_block_all_rules(block_all_ids)
         return {"children": len(children), "endpoints_synced": synced, "blocked_all": len(block_all_ids)}

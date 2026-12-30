@@ -201,10 +201,10 @@ func ScheduleMatchesLocal(sch Schedule, localDt time.Time) bool {
 
 // Evaluate computes the effective parental mode following exact deterministic precedence:
 //  1. Manual hard lock / active pause
-//  2. Active manual overrides (free / sleep / study)
+//  2. Active manual temporary unlock (free) / manual sleep
 //  3. Automatic sleep / bedtime / downtime schedule (block_all)
 //  4. Daily quota exhausted (shared across all child endpoints, including bonus_minutes)
-//  5. Automatic study_focus schedule (block_entertainment / allow_only_study)
+//  5. Manual or automatic study_focus schedule (block_entertainment / allow_only_study)
 //  6. Free mode (base policy blocked_services only)
 func Evaluate(in EvaluationInput) Evaluation {
 	now := in.NowUTC.UTC()
@@ -312,7 +312,9 @@ func Evaluate(in EvaluationInput) Evaluation {
 		}
 	}
 
-	// 2. Manual temporary overrides explicitly toggled by parent (free / sleep / study).
+	// 2. Manual temporary overrides explicitly toggled by parent (free / sleep).
+	// Note (CRIT-01): manual_mode="study" is evaluated at #5 below bedtime and quota_exceeded
+	// so Study Mode can NEVER bypass sleep schedules or exhausted daily quotas.
 	switch manualMode {
 	case "free":
 		return Evaluation{
@@ -346,24 +348,6 @@ func Evaluate(in EvaluationInput) Evaluation {
 			RemainingSeconds:    remainingSec,
 			BlockedServices:     mergeEntertainment(),
 			ActiveScheduleLabel: "Chế độ Giờ ngủ",
-			SafeSearch:          safeSearch,
-			AdultFilter:         adultFilter,
-		}
-	case "study":
-		return Evaluation{
-			ChildID:             in.Child.ID,
-			DateLocal:           dateLocal,
-			LocalTimeHHMM:       hhmm,
-			EffectiveMode:       "study",
-			NetworkAction:       "block_entertainment",
-			ReasonVI:            "Phụ huynh đang bật Chế độ Giờ học — tạm chặn YouTube, TikTok và game.",
-			UsedSeconds:         usedSec,
-			StudySeconds:        studySec,
-			BonusMinutes:        bonusMin,
-			LimitSeconds:        limitSec,
-			RemainingSeconds:    remainingSec,
-			BlockedServices:     mergeEntertainment(),
-			ActiveScheduleLabel: "Chế độ Giờ học",
 			SafeSearch:          safeSearch,
 			AdultFilter:         adultFilter,
 		}
@@ -435,7 +419,26 @@ func Evaluate(in EvaluationInput) Evaluation {
 		}
 	}
 
-	// 5. Automatic Study Focus schedule.
+	// 5. Manual or Automatic Study Focus schedule.
+	if manualMode == "study" {
+		return Evaluation{
+			ChildID:             in.Child.ID,
+			DateLocal:           dateLocal,
+			LocalTimeHHMM:       hhmm,
+			EffectiveMode:       "study",
+			NetworkAction:       "block_entertainment",
+			ReasonVI:            "Phụ huynh đang bật Chế độ Giờ học — tạm chặn YouTube, TikTok và game.",
+			UsedSeconds:         usedSec,
+			StudySeconds:        studySec,
+			BonusMinutes:        bonusMin,
+			LimitSeconds:        limitSec,
+			RemainingSeconds:    remainingSec,
+			BlockedServices:     mergeEntertainment(),
+			ActiveScheduleLabel: "Chế độ Giờ học",
+			SafeSearch:          safeSearch,
+			AdultFilter:         adultFilter,
+		}
+	}
 	if activeStudy != nil {
 		label := activeStudy.Label
 		if label == "" {

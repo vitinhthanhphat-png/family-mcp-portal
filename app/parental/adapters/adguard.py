@@ -7,6 +7,8 @@ import base64
 import hashlib
 import json
 import logging
+import re
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -26,8 +28,10 @@ from app.security import (
 logger = logging.getLogger("family_mcp.parental.adguard")
 
 MAX_ADGUARD_HTTP_BYTES = 512 * 1024
+DIGEST_CACHE_TTL_SECONDS = 600.0
 MANAGED_BEGIN = "# BEGIN FMP_PARENTAL (DO NOT EDIT)"
 MANAGED_END = "# END FMP_PARENTAL"
+_ADGUARD_EP_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 
 
 def mask_adguard_url(url: str) -> str:
@@ -80,8 +84,8 @@ class AdGuardHomeAdapter:
         self.settings = settings
         self.db = db
         self._transport = transport
-        self._applied_client_digests: dict[str, str] = {}
-        self._applied_rules_digest: str = ""
+        self._applied_client_digests: dict[str, tuple[str, float]] = {}
+        self._applied_rules_digest: tuple[str, float] = ("", 0.0)
 
     def get_config(self) -> tuple[str, str, str, str]:
         """Resolve (url, username, password, mode) preferring ENV over encrypted DB settings."""
@@ -163,7 +167,7 @@ class AdGuardHomeAdapter:
         if cleaned_doh is not None:
             self.db.set_setting("parental_adguard_doh_url", cleaned_doh)
         self._applied_client_digests.clear()
-        self._applied_rules_digest = ""
+        self._applied_rules_digest = ("", 0.0)
         return self.public_status()
 
     def validate_url(self, url: str) -> str:
@@ -339,7 +343,9 @@ class AdGuardHomeAdapter:
             "tags": [],
         }
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
-        if self._applied_client_digests.get(endpoint["id"]) == digest:
+        now_mono = time.monotonic()
+        cached = self._applied_client_digests.get(endpoint["id"])
+        if cached is not None and cached[0] == digest and (now_mono - cached[1]) < DIGEST_CACHE_TTL_SECONDS:
             return {"ok": True, "unchanged": True, "client_name": client_name}
 
         try:
@@ -349,12 +355,12 @@ class AdGuardHomeAdapter:
                 json_body={"name": client_name, "data": payload},
             )
             if code_u in (200, 204):
-                self._applied_client_digests[endpoint["id"]] = digest
+                self._applied_client_digests[endpoint["id"]] = (digest, now_mono)
                 return {"ok": True, "updated": True, "client_name": client_name}
 
             code_a, _ = await self._request_json("POST", "/control/clients/add", json_body=payload)
             if code_a in (200, 204):
-                self._applied_client_digests[endpoint["id"]] = digest
+                self._applied_client_digests[endpoint["id"]] = (digest, now_mono)
                 return {"ok": True, "created": True, "client_name": client_name}
 
             return {"ok": False, "detail": f"AdGuard client sync failed (HTTP {code_u}/{code_a})"}
@@ -368,9 +374,19 @@ class AdGuardHomeAdapter:
         if not url or mode == "none":
             return {"ok": True, "skipped": True}
 
-        managed_lines = [f"||*^$client='fmp_{ep_id}',important" for ep_id in sorted(set(blocked_endpoint_ids))]
+        managed_lines: list[str] = []
+        for ep_id in sorted(set(blocked_endpoint_ids)):
+            clean_id = str(ep_id or "")
+            if not _ADGUARD_EP_ID_RE.fullmatch(clean_id):
+                raise ValueError(f"Endpoint ID không hợp lệ cho quy tắc AdGuard: {clean_id[:32]}")
+            managed_lines.append(f"||*^$client='fmp_{clean_id}',important")
+
         digest = hashlib.sha256("\n".join(managed_lines).encode("utf-8")).hexdigest()
-        if self._applied_rules_digest == digest:
+        now_mono = time.monotonic()
+        if (
+            self._applied_rules_digest[0] == digest
+            and (now_mono - self._applied_rules_digest[1]) < DIGEST_CACHE_TTL_SECONDS
+        ):
             return {"ok": True, "unchanged": True}
 
         try:
@@ -380,11 +396,11 @@ class AdGuardHomeAdapter:
             existing_rules = [str(r) for r in (status_data.get("user_rules") or [])]
             merged = merge_managed_rules(existing_rules, managed_lines)
             if merged == existing_rules:
-                self._applied_rules_digest = digest
+                self._applied_rules_digest = (digest, now_mono)
                 return {"ok": True, "unchanged": True}
             code_set, _ = await self._request_json("POST", "/control/filtering/set_rules", json_body={"rules": merged})
             if code_set in (200, 204):
-                self._applied_rules_digest = digest
+                self._applied_rules_digest = (digest, now_mono)
                 return {"ok": True, "updated": True, "blocked_count": len(managed_lines)}
             return {"ok": False, "detail": f"AdGuard set_rules HTTP {code_set}"}
         except Exception as exc:

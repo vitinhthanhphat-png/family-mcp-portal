@@ -67,7 +67,7 @@ def resolve_doh_base_url(settings: Settings, db: Database) -> str:
     return validated.rstrip("/")
 
 
-def build_doh_server_url(doh_base_url: str, doh_client_id: str) -> str:
+def build_doh_server_url(doh_base_url: str, doh_client_id: str, *, block_private: bool = False) -> str:
     """Compose https://<host>/dns-query/<doh_client_id> safely without duplicate /dns-query segments."""
     cid = (doh_client_id or "").strip().lower()
     if not _DOH_CLIENT_ID_RE.match(cid):
@@ -76,8 +76,11 @@ def build_doh_server_url(doh_base_url: str, doh_client_id: str) -> str:
         (doh_base_url or "").strip().rstrip("/"),
         allowed_schemes=("https",),
         require_tls_public=True,
+        block_private=block_private,
     ).rstrip("/")
     parsed = urlparse(validated_base)
+    if parsed.query or parsed.fragment:
+        raise ValueError("URL DoH không được chứa query string (?) hoặc fragment (#).")
     path_clean = (parsed.path or "").rstrip("/")
     if path_clean.endswith("/dns-query"):
         return f"{validated_base}/{cid}"
@@ -88,6 +91,8 @@ def build_ios_mobileconfig(
     endpoint: dict[str, Any],
     child_name: str,
     doh_base_url: str,
+    *,
+    block_private: bool = False,
 ) -> tuple[bytes, str]:
     """
     Build an Apple iOS/iPadOS DNS-over-HTTPS .mobileconfig XML profile using plistlib.dumps().
@@ -100,7 +105,7 @@ def build_ios_mobileconfig(
     if not doh_client_id:
         raise ValueError("Thiết bị iOS chưa có adguard_client_id (DoH ClientID).")
 
-    server_url = build_doh_server_url(doh_base_url, doh_client_id)
+    server_url = build_doh_server_url(doh_base_url, doh_client_id, block_private=block_private)
 
     safe_id = _safe_identifier(ep_id)
     ep_name = _sanitize_display_text(endpoint.get("name"), max_len=40, fallback="iPhone/iPad")

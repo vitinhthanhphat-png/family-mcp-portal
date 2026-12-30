@@ -113,7 +113,7 @@ def test_sec19_pack5_opt_in_kids_isolation_and_voice_oob_2fa(tmp_path: Path):
         sh_dev = app.state.db.get_device(r_sh.json()["device"]["id"])
         assert sh_dev is not None
 
-        # Verify XiaoZhi tools/list returns ALL 26/26 tools in 1 frame (< 65536 bytes)
+        # Verify XiaoZhi tools/list returns ALL 29/29 tools in 1 frame (< 65536 bytes)
         list_resp = asyncio.run(
             handle_mcp_jsonrpc(
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
@@ -125,7 +125,7 @@ def test_sec19_pack5_opt_in_kids_isolation_and_voice_oob_2fa(tmp_path: Path):
             )
         )
         assert list_resp is not None
-        assert len(list_resp["result"]["tools"]) == 26
+        assert len(list_resp["result"]["tools"]) == 29
         assert "nextCursor" not in list_resp["result"]
         assert len(json.dumps(list_resp, ensure_ascii=False).encode("utf-8")) < 65536
 

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""SQLite repository for Family Parental Control (additive migrations 001..002, zero SQL f-strings)."""
+"""SQLite repository for Family Parental Control (additive migrations 001..003, zero SQL f-strings)."""
 
 from __future__ import annotations
 
 import datetime as dt
 import hmac
+import ipaddress
 import json
 import secrets
 import sqlite3
@@ -19,6 +20,7 @@ from app.parental.models import (
     MAX_PARENTAL_EVENTS,
     MAX_PARENTAL_POLICIES,
     MAX_PENDING_REQ_PER_CHILD,
+    MAX_PENDING_TIME_REQUESTS,
     MAX_POLICY_SCHEDULES,
     MAX_REQ_PER_CHILD_PER_DAY,
     MAX_REQ_PER_CHILD_PER_HOUR,
@@ -47,6 +49,61 @@ _PAIRING_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
 _DOH_CLIENT_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 MAX_IOS_ENROLL_TOKENS = 50
 MAX_PAIRING_FAILED_ATTEMPTS = 5
+MAX_UNDO_TOKENS = 100
+
+
+def _validate_optional_lan_ip(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError as exc:
+        raise ValueError("Địa chỉ IP LAN không hợp lệ.") from exc
+    return str(ip_obj)
+
+
+def _sanitize_json_value(val: Any, *, redact: bool, max_str: int = 160, depth: int = 0) -> Any:
+    if depth > 4:
+        return "..."
+    if isinstance(val, str):
+        s = redact_secrets(val) if redact else val
+        return s.replace("\r", " ").replace("\n", " ")[:max_str]
+    if isinstance(val, (int, float, bool)) or val is None:
+        return val
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in list(val.items())[:24]:
+            ks = (redact_secrets(str(k)) if redact else str(k))[:48]
+            out[ks] = _sanitize_json_value(v, redact=redact, max_str=max_str, depth=depth + 1)
+        return out
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(item, redact=redact, max_str=max_str, depth=depth + 1) for item in list(val)[:24]]
+    s = redact_secrets(str(val)) if redact else str(val)
+    return s[:max_str]
+
+
+def _safe_json_dumps_bounded(data: dict[str, Any] | None, *, max_len: int = 1024, redact: bool = False) -> str:
+    """Serialize a dict to valid bounded JSON without ever slicing mid-JSON (MED-02)."""
+    if not isinstance(data, dict) or not data:
+        return "{}"
+    cleaned = _sanitize_json_value(data, redact=redact, max_str=160)
+    serialized = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= max_len:
+        return serialized
+    shrunk = _sanitize_json_value(data, redact=redact, max_str=48)
+    serialized = json.dumps(shrunk, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= max_len:
+        return serialized
+    return '{"_truncated":true}'
+
+
+def _safe_json_loads_dict(raw: Any) -> dict[str, Any]:
+    try:
+        parsed = json.loads(str(raw or "{}"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 def generate_ios_doh_client_id() -> str:
@@ -212,6 +269,15 @@ class ParentalStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS parental_undo_tokens (
+                    id TEXT PRIMARY KEY,
+                    child_id TEXT NOT NULL,
+                    prev_state_json TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_ep_child ON managed_endpoints(child_id);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_ep_agent_token_hash
                     ON managed_endpoints(agent_token_hash) WHERE agent_token_hash != '';
@@ -223,8 +289,17 @@ class ParentalStore:
                 CREATE INDEX IF NOT EXISTS idx_pevents_child ON parental_events(child_id, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_ios_enroll_ep ON ios_enroll_tokens(endpoint_id);
                 CREATE INDEX IF NOT EXISTS idx_ios_enroll_exp ON ios_enroll_tokens(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_undo_exp ON parental_undo_tokens(expires_at);
                 """
             )
+            usage_cols = {
+                row["name"] for row in cur.execute("PRAGMA table_info(usage_daily_logs)").fetchall()
+            }
+            if "last_boot_id" not in usage_cols:
+                cur.execute("ALTER TABLE usage_daily_logs ADD COLUMN last_boot_id TEXT NOT NULL DEFAULT ''")
+            if "last_delta_at" not in usage_cols:
+                cur.execute("ALTER TABLE usage_daily_logs ADD COLUMN last_delta_at TEXT NOT NULL DEFAULT ''")
+
             now_mig = utc_now_iso()
             cur.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
@@ -233,6 +308,10 @@ class ParentalStore:
             cur.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
                 (2, "002_agent_wss_and_ios_v1", now_mig),
+            )
+            cur.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
+                (3, "003_security_hardening_v1", now_mig),
             )
             self._seed_default_policy(cur)
 
@@ -680,6 +759,7 @@ class ParentalStore:
         if tier not in VALID_ENFORCE_TIERS:
             raise ValueError(f"enforce_tier '{tier}' không hợp lệ.")
         mac = validate_mac_address(mac_address)
+        clean_ip = _validate_optional_lan_ip(lan_ip)
         ag_cid = validate_adguard_client_id(adguard_client_id)
         if not ag_cid:
             if plat == "ios_doh":
@@ -699,7 +779,7 @@ class ParentalStore:
                     "INSERT INTO managed_endpoints(id, child_id, name, platform, enforce_tier, mac_address, "
                     "lan_ip, adguard_client_id, adb_port, created_at, updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (ep_id, child_id, clean_name, plat, tier, mac, lan_ip.strip(), ag_cid, int(adb_port), now, now),
+                    (ep_id, child_id, clean_name, plat, tier, mac, clean_ip, ag_cid, int(adb_port), now, now),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError("Trùng mã AdGuard client_id đã sử dụng cho thiết bị khác.") from exc
@@ -719,7 +799,7 @@ class ParentalStore:
         if tier not in VALID_ENFORCE_TIERS:
             raise ValueError("enforce_tier không hợp lệ.")
         mac = validate_mac_address(str(fields.get("mac_address", existing["mac_address"])))
-        lan_ip = str(fields.get("lan_ip", existing["lan_ip"])).strip()
+        lan_ip = _validate_optional_lan_ip(str(fields.get("lan_ip", existing["lan_ip"])))
         ag_cid = validate_adguard_client_id(str(fields.get("adguard_client_id", existing["adguard_client_id"])))
         if not ag_cid and plat == "ios_doh":
             ag_cid = generate_ios_doh_client_id()
@@ -736,31 +816,34 @@ class ParentalStore:
         lock_until = str(fields.get("lock_override_until", existing["lock_override_until"])).strip()
         now = utc_now_iso()
         with self.db.transaction() as cur:
-            cur.execute(
-                "UPDATE managed_endpoints SET name=?, platform=?, enforce_tier=?, mac_address=?, lan_ip=?, "
-                "adguard_client_id=?, adb_port=?, agent_version=?, os_info=?, last_policy_version=?, "
-                "last_state=?, last_seen_at=?, last_foreground_app=?, "
-                "lock_override_mode=?, lock_override_until=?, updated_at=? WHERE id=?",
-                (
-                    name,
-                    plat,
-                    tier,
-                    mac,
-                    lan_ip,
-                    ag_cid,
-                    adb_port,
-                    agent_version,
-                    os_info,
-                    last_policy_version,
-                    last_state,
-                    last_seen_at,
-                    last_fg,
-                    lock_mode,
-                    lock_until,
-                    now,
-                    endpoint_id,
-                ),
-            )
+            try:
+                cur.execute(
+                    "UPDATE managed_endpoints SET name=?, platform=?, enforce_tier=?, mac_address=?, lan_ip=?, "
+                    "adguard_client_id=?, adb_port=?, agent_version=?, os_info=?, last_policy_version=?, "
+                    "last_state=?, last_seen_at=?, last_foreground_app=?, "
+                    "lock_override_mode=?, lock_override_until=?, updated_at=? WHERE id=?",
+                    (
+                        name,
+                        plat,
+                        tier,
+                        mac,
+                        lan_ip,
+                        ag_cid,
+                        adb_port,
+                        agent_version,
+                        os_info,
+                        last_policy_version,
+                        last_state,
+                        last_seen_at,
+                        last_fg,
+                        lock_mode,
+                        lock_until,
+                        now,
+                        endpoint_id,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("Trùng mã AdGuard client_id đã sử dụng cho thiết bị khác.") from exc
         return self.get_endpoint(endpoint_id)
 
     def ensure_ios_doh_client_id(self, endpoint_id: str) -> dict[str, Any] | None:
@@ -1052,6 +1135,73 @@ class ParentalStore:
             ).fetchone()
             return self._row_to_endpoint(ep_row) if ep_row else None
 
+    # ----- Stateful Single-Use Undo Tokens (CRIT-01 / SEC-19) -----
+    def create_undo_token(
+        self,
+        child_id: str,
+        prev_state: dict[str, Any],
+        ttl_seconds: int = 300,
+        *,
+        now_utc: dt.datetime | None = None,
+    ) -> str:
+        base = now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)
+        now_iso = base.isoformat(timespec="seconds")
+        ttl = max(30, min(1800, int(ttl_seconds)))
+        expires_at = _utc_plus_seconds(ttl, now_utc=base)
+        undo_id = f"u_{secrets.token_urlsafe(12)}"
+        safe_prev = {
+            "is_paused": bool(prev_state.get("is_paused", False)),
+            "pause_until": str(prev_state.get("pause_until") or "").strip()[:40],
+            "manual_mode": str(prev_state.get("manual_mode") or "").strip().lower()[:16],
+            "manual_mode_until": str(prev_state.get("manual_mode_until") or "").strip()[:40],
+        }
+        prev_json = json.dumps(safe_prev, ensure_ascii=False, separators=(",", ":"))
+        with self.db.transaction() as cur:
+            cur.execute("DELETE FROM parental_undo_tokens WHERE expires_at <= ? OR used_at != ''", (now_iso,))
+            cnt = cur.execute("SELECT COUNT(*) FROM parental_undo_tokens").fetchone()[0]
+            if cnt >= MAX_UNDO_TOKENS:
+                cur.execute(
+                    "DELETE FROM parental_undo_tokens WHERE id IN ("
+                    "SELECT id FROM parental_undo_tokens ORDER BY created_at ASC LIMIT ?)",
+                    (cnt - MAX_UNDO_TOKENS + 1,),
+                )
+            cur.execute(
+                "INSERT INTO parental_undo_tokens(id, child_id, prev_state_json, expires_at, used_at, created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (undo_id, child_id, prev_json, expires_at, "", now_iso),
+            )
+        return undo_id
+
+    def consume_undo_token_atomic(
+        self,
+        undo_id: str,
+        *,
+        now_utc: dt.datetime | None = None,
+    ) -> dict[str, Any] | None:
+        cleaned = (undo_id or "").strip()
+        if not cleaned or len(cleaned) > 64:
+            return None
+        base = now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)
+        now_iso = base.isoformat(timespec="seconds")
+        with self.db.transaction() as cur:
+            cur.execute(
+                "UPDATE parental_undo_tokens SET used_at=? WHERE id=? AND used_at='' AND expires_at > ?",
+                (now_iso, cleaned, now_iso),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = cur.execute(
+                "SELECT id, child_id, prev_state_json FROM parental_undo_tokens WHERE id=?",
+                (cleaned,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": row["id"],
+                "child_id": row["child_id"],
+                "prev_state": _safe_json_loads_dict(row["prev_state_json"]),
+            }
+
     # ----- Usage Daily Logs (shared across all endpoints of a child) -----
     def get_child_usage_today(self, child_id: str, date_local: str) -> dict[str, Any]:
         with self.db.transaction() as cur:
@@ -1112,27 +1262,47 @@ class ParentalStore:
         app_deltas: dict[str, int] | None = None,
         source_kind: str = "adb",
         seq: int = 0,
+        boot_id: str = "",
+        now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
         active_add = max(0, min(3600, int(active_delta_sec)))
         study_add = max(0, min(3600, int(study_delta_sec)))
-        now = utc_now_iso()
+        clean_boot_id = (boot_id or "").strip()[:64]
+        base = now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)
+        now = base.isoformat(timespec="seconds")
+
+        if source_kind == "agent" and int(seq) < 1:
+            raise ValueError("seq phải là số nguyên dương (>= 1).")
+
         with self.db.transaction() as cur:
             row = cur.execute(
-                "SELECT active_seconds, study_seconds, app_breakdown_json, last_seq FROM usage_daily_logs "
-                "WHERE date_local=? AND child_id=? AND endpoint_id=?",
+                "SELECT active_seconds, study_seconds, app_breakdown_json, last_seq, last_boot_id, last_delta_at "
+                "FROM usage_daily_logs WHERE date_local=? AND child_id=? AND endpoint_id=?",
                 (date_local, child_id, endpoint_id),
             ).fetchone()
-            if row and seq > 0 and int(row["last_seq"]) >= seq:
-                return {"deduplicated": True, "active_seconds": int(row["active_seconds"])}
+            prev_last_seq = int(row["last_seq"]) if row else 0
+            prev_boot_id = str(row["last_boot_id"] or "") if row else ""
+
+            rebooted = False
+            if source_kind == "agent":
+                if row and clean_boot_id and clean_boot_id != prev_boot_id:
+                    effective_last_seq = 0
+                    rebooted = True
+                else:
+                    effective_last_seq = prev_last_seq
+                if row and not rebooted and int(seq) <= effective_last_seq:
+                    return {"deduplicated": True, "active_seconds": int(row["active_seconds"])}
+                if (effective_last_seq > 0 and int(seq) > effective_last_seq + 1000) or int(seq) > 1_000_000:
+                    raise ValueError("seq jump out of bounds")
+                new_seq = int(seq)
+            else:
+                if row and seq > 0 and prev_last_seq >= seq:
+                    return {"deduplicated": True, "active_seconds": int(row["active_seconds"])}
+                new_seq = max(prev_last_seq, int(seq))
 
             cur_active = int(row["active_seconds"]) if row else 0
             cur_study = int(row["study_seconds"]) if row else 0
-            try:
-                bd = json.loads(row["app_breakdown_json"]) if row else {}
-                if not isinstance(bd, dict):
-                    bd = {}
-            except (ValueError, TypeError):
-                bd = {}
+            bd = _safe_json_loads_dict(row["app_breakdown_json"]) if row else {}
 
             if app_deltas:
                 for raw_app, secs in app_deltas.items():
@@ -1142,21 +1312,29 @@ class ParentalStore:
                     s_int = max(0, min(3600, int(secs)))
                     if s_int > 0:
                         bd[app_name] = min(86400, int(bd.get(app_name, 0)) + s_int)
-                # Keep top 20 apps only (privacy + bounded JSON <= 4 KB)
+                # Keep top 20 apps only (privacy + bounded valid JSON <= 4 KB)
                 if len(bd) > 20:
                     top = sorted(bd.items(), key=lambda kv: kv[1], reverse=True)[:20]
                     bd = dict(top)
 
             new_active = min(86400, cur_active + active_add)
             new_study = min(86400, cur_study + study_add)
-            new_seq = max(int(row["last_seq"]) if row else 0, int(seq))
-            bd_json = json.dumps(bd, ensure_ascii=False)[:4000]
+            bd_json = json.dumps(bd, ensure_ascii=False, separators=(",", ":"))
+            while len(bd_json) > 4000 and bd:
+                min_k = min(bd, key=bd.__getitem__)
+                bd.pop(min_k, None)
+                bd_json = json.dumps(bd, ensure_ascii=False, separators=(",", ":"))
+            if len(bd_json) > 4000:
+                bd_json = "{}"
+
+            stored_boot_id = clean_boot_id if clean_boot_id else prev_boot_id
             cur.execute(
                 "INSERT INTO usage_daily_logs(date_local, child_id, endpoint_id, active_seconds, study_seconds, "
-                "bonus_minutes, app_breakdown_json, source_kind, last_seq, updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?) "
+                "bonus_minutes, app_breakdown_json, source_kind, last_seq, last_boot_id, last_delta_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(date_local, child_id, endpoint_id) DO UPDATE SET "
-                "active_seconds=?, study_seconds=?, app_breakdown_json=?, source_kind=?, last_seq=?, updated_at=?",
+                "active_seconds=?, study_seconds=?, app_breakdown_json=?, source_kind=?, last_seq=?, "
+                "last_boot_id=?, last_delta_at=?, updated_at=?",
                 (
                     date_local,
                     child_id,
@@ -1167,12 +1345,16 @@ class ParentalStore:
                     bd_json,
                     source_kind,
                     new_seq,
+                    stored_boot_id,
+                    now,
                     now,
                     new_active,
                     new_study,
                     bd_json,
                     source_kind,
                     new_seq,
+                    stored_boot_id,
+                    now,
                     now,
                 ),
             )
@@ -1204,7 +1386,7 @@ class ParentalStore:
             "child_id": row["child_id"],
             "endpoint_id": row["endpoint_id"] or "",
             "action_kind": row["action_kind"],
-            "action_payload": json.loads(row["action_payload_json"] or "{}"),
+            "action_payload": _safe_json_loads_dict(row["action_payload_json"]),
             "requested_minutes": int(row["requested_minutes"]),
             "approved_minutes": int(row["approved_minutes"]),
             "reason": row["reason"],
@@ -1253,31 +1435,38 @@ class ParentalStore:
         req_id = f"req_{uuid.uuid4().hex[:10]}"
         clean_reason = redact_secrets(str(reason or "")).replace("\r", " ").replace("\n", " ").strip()[:200]
         req_min = max(0, min(180, int(requested_minutes)))
+        safe_payload_json = _safe_json_dumps_bounded(action_payload, max_len=1024, redact=True)
 
         with self.db.transaction() as cur:
             cur.execute(
                 "UPDATE time_requests SET status='expired', decided_at=? WHERE status='pending' AND expires_at <= ?",
                 (now_iso, now_iso),
             )
+            total_pending = cur.execute(
+                "SELECT COUNT(*) FROM time_requests WHERE status='pending'"
+            ).fetchone()[0]
+            if total_pending >= MAX_PENDING_TIME_REQUESTS:
+                raise ValueError("Hàng đợi yêu cầu chờ duyệt đã đầy. Vui lòng xử lý các yêu cầu trước.")
+
             if enforce_kid_rate_limit:
                 pending_cnt = cur.execute(
-                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND status='pending' AND action_kind='bonus_time'",
-                    (child_id,),
+                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND status='pending' AND action_kind=?",
+                    (child_id, action_kind),
                 ).fetchone()[0]
                 if pending_cnt >= MAX_PENDING_REQ_PER_CHILD:
-                    raise ValueError("Đang có 1 yêu cầu xin thêm giờ chờ ba mẹ duyệt. Hãy đợi ba mẹ phản hồi nhé!")
+                    raise ValueError("Đang có 1 yêu cầu chờ ba mẹ duyệt. Hãy đợi ba mẹ phản hồi nhé!")
                 hour_cnt = cur.execute(
-                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND action_kind='bonus_time' AND created_at >= ?",
+                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND created_at >= ?",
                     (child_id, hour_ago),
                 ).fetchone()[0]
                 if hour_cnt >= MAX_REQ_PER_CHILD_PER_HOUR:
-                    raise ValueError("Bé đã gửi quá số lần xin thêm giờ trong 1 giờ qua.")
+                    raise ValueError("Đã gửi quá số lần yêu cầu cho phép trong 1 giờ qua.")
                 day_cnt = cur.execute(
-                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND action_kind='bonus_time' AND created_at >= ?",
+                    "SELECT COUNT(*) FROM time_requests WHERE child_id=? AND created_at >= ?",
                     (child_id, day_ago),
                 ).fetchone()[0]
                 if day_cnt >= MAX_REQ_PER_CHILD_PER_DAY:
-                    raise ValueError("Bé đã dùng hết lượt xin thêm giờ hôm nay.")
+                    raise ValueError("Đã dùng hết lượt gửi yêu cầu trong hôm nay.")
 
             cur.execute(
                 "INSERT INTO time_requests(id, child_id, endpoint_id, action_kind, action_payload_json, "
@@ -1289,7 +1478,7 @@ class ParentalStore:
                     child_id,
                     endpoint_id or None,
                     action_kind,
-                    json.dumps(action_payload or {}, ensure_ascii=False)[:1024],
+                    safe_payload_json,
                     req_min,
                     0,
                     clean_reason,
@@ -1398,7 +1587,7 @@ class ParentalStore:
     ) -> None:
         sev = severity if severity in ("info", "warn", "critical") else "info"
         safe_summary = redact_secrets(str(summary or "")).replace("\r", " ").replace("\n", " ").strip()[:240]
-        safe_meta = redact_secrets(json.dumps(meta or {}, ensure_ascii=False))[:1024]
+        safe_meta = _safe_json_dumps_bounded(meta, max_len=1024, redact=True)
         now = utc_now_iso()
         with self.db.transaction() as cur:
             cur.execute(
@@ -1436,7 +1625,7 @@ class ParentalStore:
                     "severity": r["severity"],
                     "actor": r["actor"],
                     "summary": r["summary"],
-                    "meta": json.loads(r["meta_json"] or "{}"),
+                    "meta": _safe_json_loads_dict(r["meta_json"]),
                     "created_at": r["created_at"],
                 }
                 for r in rows
@@ -1447,6 +1636,7 @@ class ParentalStore:
         base = now_utc.astimezone(dt.timezone.utc) if now_utc else dt.datetime.now(dt.timezone.utc)
         cutoff_iso = (base - dt.timedelta(days=days)).isoformat(timespec="seconds")
         cutoff_date = (base - dt.timedelta(days=days)).date().isoformat()
+        now_iso = base.isoformat(timespec="seconds")
         with self.db.transaction() as cur:
             cur.execute("DELETE FROM usage_daily_logs WHERE date_local < ?", (cutoff_date,))
             usage_del = cur.rowcount
@@ -1454,13 +1644,18 @@ class ParentalStore:
             req_del = cur.rowcount
             cur.execute("DELETE FROM parental_events WHERE created_at < ?", (cutoff_iso,))
             ev_del = cur.rowcount
-            cur.execute("DELETE FROM agent_pairing_codes WHERE expires_at <= ?", (base.isoformat(timespec="seconds"),))
+            cur.execute("DELETE FROM agent_pairing_codes WHERE expires_at <= ?", (now_iso,))
             pair_del = cur.rowcount
             cur.execute(
                 "DELETE FROM ios_enroll_tokens WHERE expires_at <= ? OR download_count >= max_downloads",
-                (base.isoformat(timespec="seconds"),),
+                (now_iso,),
             )
             ios_del = cur.rowcount
+            cur.execute(
+                "DELETE FROM parental_undo_tokens WHERE expires_at <= ? OR used_at != ''",
+                (now_iso,),
+            )
+            undo_del = cur.rowcount
             # Enforce hard cap on usage_daily_logs
             u_cnt = cur.execute("SELECT COUNT(*) FROM usage_daily_logs").fetchone()[0]
             if u_cnt > MAX_USAGE_ROWS:
@@ -1476,4 +1671,5 @@ class ParentalStore:
                 "events": ev_del,
                 "pairings": pair_del,
                 "ios_enroll_tokens": ios_del,
+                "undo_tokens": undo_del,
             }

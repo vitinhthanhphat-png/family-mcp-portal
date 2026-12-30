@@ -42,7 +42,8 @@ textarea{min-height:74px;font-family:ui-monospace,Consolas,monospace;font-size:1
 .chk{display:inline-flex;align-items:center;gap:5px;background:var(--bg);border:1px solid var(--line);padding:5px 10px;border-radius:999px;font-size:12px;cursor:pointer}
 .chk input{width:auto;margin:0}
 .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
-.b-ok{background:#dcfce7;color:var(--ok)}.b-warn{background:#fef3c7;color:var(--warn)}.b-bad{background:#fee2e2;color:var(--bad)}.b-kid{background:#e0f2fe;color:#0369a1}
+.b-ok{background:#dcfce7;color:var(--ok)}.b-warn{background:#fef3c7;color:var(--warn)}.b-bad{background:#fee2e2;color:var(--bad)}.b-kid{background:#e0f2fe;color:#0369a1}.b-scope{background:#f0fdfa;color:var(--teal);border:1px solid var(--line)}.b-priv{background:#fef3c7;color:var(--warn)}
+.scope-editor{border:1.5px solid var(--teal2);background:#f7fdfb}
 .quota-bar{width:100%;height:10px;border-radius:999px;overflow:hidden;border:none;appearance:none;background:#e2e8f0}
 .quota-bar::-webkit-progress-bar{background:#e2e8f0;border-radius:999px}
 .quota-ok::-webkit-progress-value{background:var(--ok);border-radius:999px}

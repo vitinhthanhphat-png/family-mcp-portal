@@ -39,8 +39,24 @@ func EnumerateProcesses() ([]ProcessInfo, error) {
 	return nil, ErrUnsupportedOS
 }
 
+func ProcessSessionID(pid uint32) (uint32, error) {
+	return 0, ErrUnsupportedOS
+}
+
 func TerminatePID(pid uint32) error {
 	return ErrUnsupportedOS
+}
+
+func TerminateVerifiedPID(pid uint32, expectedExe string, sessionID uint32) error {
+	return ErrUnsupportedOS
+}
+
+func IsProcessSystem(pid uint32) (bool, error) {
+	return false, ErrUnsupportedOS
+}
+
+func VerifySystemProcessByWTS(pid uint32, expectedBaseName string) bool {
+	return false
 }
 
 func QueryProcessImageName(pid uint32) (string, error) {

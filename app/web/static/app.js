@@ -3,10 +3,10 @@
 'use strict';
 
 import { $, api, el, extractDetail, formatAuthError, hideAuthBar, showAuthBar } from './core.js';
-import { bindDeviceEvents, hideOneTimeToken, loadDevices, setDevicesChangeHandler, toggleWssInput } from './tab_devices.js';
+import { bindDeviceEvents, closeScopeEditor, hideOneTimeToken, loadDevices, setDevicesChangeHandler, toggleWssInput } from './tab_devices.js';
 import { bindFamilyEvents, loadFamily } from './tab_family.js';
 import { bindLogEvents, loadLogs } from './tab_logs.js';
-import { bindParentalEvents, loadParental, updateNavBadge } from './tab_parental.js';
+import { bindParentalEvents, clearParentalSecretsUi, loadParental, updateNavBadge } from './tab_parental.js';
 import { bindSettingsEvents, loadUpdateStatus } from './tab_settings.js';
 import { bindToolEvents, loadPacks } from './tab_tools.js';
 
@@ -101,6 +101,8 @@ async function logoutAdmin(){
     });
   } catch(_){}
   hideOneTimeToken();
+  closeScopeEditor();
+  clearParentalSecretsUi();
   updateNavBadge(0);
   $('admin-pwd').value = '';
   $('dev-tbody').replaceChildren(
@@ -110,6 +112,7 @@ async function logoutAdmin(){
   $('pc-queue-card').classList.add('hidden');
   $('packs-container').replaceChildren();
   $('sb-tool').replaceChildren();
+  $('sb-out').textContent = '';
   $('fm-list').replaceChildren();
   $('rem-list').replaceChildren();
   $('sh-list').replaceChildren();

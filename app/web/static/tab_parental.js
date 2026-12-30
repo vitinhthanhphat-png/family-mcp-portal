@@ -37,6 +37,39 @@ function setPcMsg(text, isError){
   m.className = (isError ? 'err-text' : 'ok-text') + ' mt-0 mb-8';
 }
 
+export function clearParentalSecretsUi(){
+  const tgOut = $('pc-tg-out');
+  if(tgOut) tgOut.textContent = '';
+  const agOut = $('pc-ag-out');
+  if(agOut) agOut.textContent = '';
+  const pairBox = $('pc-pair-box');
+  if(pairBox) pairBox.classList.add('hidden');
+  const pairCode = $('pc-pair-code');
+  if(pairCode) pairCode.textContent = '';
+  const pairQr = $('pc-pair-qr');
+  if(pairQr) clearQrCanvas(pairQr);
+  const iosBox = $('pc-ios-box');
+  if(iosBox) iosBox.classList.add('hidden');
+  const iosUrl = $('pc-ios-enroll-url');
+  if(iosUrl) iosUrl.textContent = '';
+  const iosMeta = $('pc-ios-meta');
+  if(iosMeta) iosMeta.textContent = '';
+  const iosDl = $('pc-ios-dl');
+  if(iosDl) iosDl.setAttribute('href', '#');
+  const iosQr = $('pc-ios-qr');
+  if(iosQr) clearQrCanvas(iosQr);
+  const eventsList = $('pc-events-list');
+  if(eventsList) eventsList.replaceChildren();
+  const agClients = $('pc-ag-clients-out');
+  if(agClients) agClients.textContent = '';
+  const agPass = $('pc-ag-pass');
+  if(agPass) agPass.value = '';
+  const tgTok = $('pc-tg-token');
+  if(tgTok) tgTok.value = '';
+  const pinIn = $('pc-pin-input');
+  if(pinIn) pinIn.value = '';
+}
+
 export function updateNavBadge(count){
   const badge = $('nav-parental-badge');
   if(!badge) return;

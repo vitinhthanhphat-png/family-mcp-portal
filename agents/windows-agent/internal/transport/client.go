@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -62,6 +63,10 @@ func Pair(ctx context.Context, serverURL string, req protocol.PairRequest) (*pro
 
 	httpClient := &http.Client{
 		Timeout: DefaultDialTimeout,
+		// MED-02: Never follow redirects so HTTPS -> HTTP downgrade or Bearer/code leakage is impossible.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			TLSClientConfig: config.NewTLSConfig(),
 		},
@@ -103,14 +108,15 @@ func Pair(ctx context.Context, serverURL string, req protocol.PairRequest) (*pro
 
 // Handlers groups callbacks triggered by server frames.
 type Handlers struct {
-	OnHelloAck           func(protocol.HelloAckPayload)
-	OnHeartbeatAck       func(protocol.HeartbeatAckPayload)
-	OnPolicySync         func(raw []byte, parsed *protocol.PolicySyncPayload)
-	OnUsageAck           func(protocol.UsageAckPayload)
-	OnCommand            func(ctx context.Context, cmd protocol.CommandPayload) protocol.CommandAckPayload
-	OnConnectionChanged  func(connected bool)
-	CurrentPolicyVersion func() int64
-	BuildHeartbeat       func() protocol.HeartbeatPayload
+	OnHelloAck               func(protocol.HelloAckPayload)
+	OnHeartbeatAck           func(protocol.HeartbeatAckPayload)
+	OnPolicySync             func(raw []byte, parsed *protocol.PolicySyncPayload)
+	OnUsageAck               func(protocol.UsageAckPayload)
+	OnCommand                func(ctx context.Context, cmd protocol.CommandPayload) protocol.CommandAckPayload
+	OnConnectionChanged      func(connected bool)
+	CurrentPolicyVersion     func() int64
+	CurrentPolicyServerEpoch func() int64
+	BuildHeartbeat           func() protocol.HeartbeatPayload
 }
 
 // ClientConfig configures the /ws/agent v1 WebSocket client.
@@ -121,6 +127,7 @@ type ClientConfig struct {
 	AgentToken      string
 	AgentVersion    string
 	OSInfo          string
+	BootID          string
 	Clock           *clock.MonotonicClock
 	HeartbeatSec    int
 	InitialBackoff  time.Duration
@@ -133,6 +140,7 @@ type ClientConfig struct {
 type Client struct {
 	cfg      ClientConfig
 	wsURL    string
+	bootID   string
 	httpCli  *http.Client
 	initBack time.Duration
 	maxBack  time.Duration
@@ -179,13 +187,23 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		maxQueue = DefaultMaxOfflineUsage
 	}
 
+	bootID := strings.TrimSpace(cfg.BootID)
+	if bootID == "" {
+		bootID = protocol.NewBootID()
+	}
+
 	return &Client{
 		cfg:      cfg,
 		wsURL:    wsURL,
+		bootID:   bootID,
 		initBack: initBack,
 		maxBack:  maxBack,
 		maxQueue: maxQueue,
 		httpCli: &http.Client{
+			// MED-02: Never follow redirects on WebSocket upgrade (blocks HTTPS -> HTTP downgrade).
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				TLSClientConfig: config.NewTLSConfig(),
 			},
@@ -237,6 +255,9 @@ func (c *Client) PendingUsageCount() int {
 
 // SendUsageDelta queues delta for at-least-once delivery (capped at 1440 items) and transmits immediately if online.
 func (c *Client) SendUsageDelta(ctx context.Context, delta protocol.UsageDeltaPayload) {
+	if delta.BootID == "" {
+		delta.BootID = c.bootID
+	}
 	connected := c.IsConnected()
 	if !connected {
 		delta.OfflineBuffered = true
@@ -349,6 +370,7 @@ func (c *Client) connectAndServe(ctx context.Context) (bool, error) {
 		OSInfo:          c.cfg.OSInfo,
 		PolicyVersion:   polVer,
 		ProtocolVersion: protocol.ProtocolVersion,
+		BootID:          c.bootID,
 	}
 	if err := c.writeEnvelope(ctx, protocol.TypeHello, hello); err != nil {
 		return false, err
@@ -358,7 +380,10 @@ func (c *Client) connectAndServe(ctx context.Context) (bool, error) {
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
 	defer sessionCancel()
 
-	go c.heartbeatLoop(sessionCtx, time.Duration(c.cfg.HeartbeatSec)*time.Second, hbIntervalCh)
+	var lastServerActivity atomic.Int64
+	lastServerActivity.Store(time.Now().UnixNano())
+
+	go c.heartbeatLoop(sessionCtx, sessionCancel, time.Duration(c.cfg.HeartbeatSec)*time.Second, hbIntervalCh, &lastServerActivity)
 
 	handshakeOK := false
 	for {
@@ -366,6 +391,7 @@ func (c *Client) connectAndServe(ctx context.Context) (bool, error) {
 		if err != nil {
 			return handshakeOK, err
 		}
+		lastServerActivity.Store(time.Now().UnixNano())
 		if msgType != websocket.MessageText {
 			continue
 		}
@@ -430,6 +456,17 @@ func (c *Client) connectAndServe(ctx context.Context) (bool, error) {
 			if err := json.Unmarshal(env.Payload, &cmd); err != nil {
 				continue
 			}
+			// MED-03: Verify cmd_hmac whenever present before dispatching command to Enforcer.
+			if err := protocol.VerifyCommandHMAC(env.Payload, c.cfg.AgentToken); err != nil {
+				_ = c.writeEnvelope(sessionCtx, protocol.TypeCommandAck, protocol.CommandAckPayload{
+					CmdID:     cmd.CmdID,
+					Action:    cmd.Action,
+					OK:        false,
+					AppliedAt: c.cfg.Clock.NowUTC().Format(time.RFC3339),
+					Detail:    err.Error(),
+				})
+				continue
+			}
 			var ack protocol.CommandAckPayload
 			if c.cfg.Handlers.OnCommand != nil {
 				ack = c.cfg.Handlers.OnCommand(sessionCtx, cmd)
@@ -451,7 +488,11 @@ func (c *Client) handlePolicySync(ctx context.Context, rawPayload []byte) {
 	if c.cfg.Handlers.CurrentPolicyVersion != nil {
 		curVer = c.cfg.Handlers.CurrentPolicyVersion()
 	}
-	parsed, err := protocol.VerifyPolicySync(rawPayload, c.cfg.AgentToken, curVer)
+	var lastEpoch int64
+	if c.cfg.Handlers.CurrentPolicyServerEpoch != nil {
+		lastEpoch = c.cfg.Handlers.CurrentPolicyServerEpoch()
+	}
+	parsed, err := protocol.VerifyPolicySyncWithEpoch(rawPayload, c.cfg.AgentToken, curVer, lastEpoch)
 	if err != nil {
 		var tmp struct {
 			PolicyVersion int64 `json:"policy_version"`
@@ -473,11 +514,18 @@ func (c *Client) handlePolicySync(ctx context.Context, rawPayload []byte) {
 	})
 }
 
-func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration, updateCh <-chan time.Duration) {
+func (c *Client) heartbeatLoop(
+	ctx context.Context,
+	cancelSession context.CancelFunc,
+	interval time.Duration,
+	updateCh <-chan time.Duration,
+	lastServerActivity *atomic.Int64,
+) {
 	if interval < 5*time.Second {
 		interval = 30 * time.Second
 	}
-	ticker := time.NewTicker(interval)
+	curInterval := interval
+	ticker := time.NewTicker(curInterval)
 	defer ticker.Stop()
 
 	for {
@@ -486,9 +534,18 @@ func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration, upda
 			return
 		case newInterval := <-updateCh:
 			if newInterval >= 5*time.Second {
-				ticker.Reset(newInterval)
+				curInterval = newInterval
+				ticker.Reset(curInterval)
 			}
 		case <-ticker.C:
+			// MED-06: Detect silent/half-open zombie connections (> 2.5x heartbeat interval with no server traffic).
+			if lastServerActivity != nil {
+				idle := time.Since(time.Unix(0, lastServerActivity.Load()))
+				if idle > (curInterval*5)/2 {
+					cancelSession()
+					return
+				}
+			}
 			var hb protocol.HeartbeatPayload
 			if c.cfg.Handlers.BuildHeartbeat != nil {
 				hb = c.cfg.Handlers.BuildHeartbeat()
@@ -499,7 +556,10 @@ func (c *Client) heartbeatLoop(ctx context.Context, interval time.Duration, upda
 				}
 			}
 			hb.ForegroundApp = protocol.SanitizeAppName(hb.ForegroundApp)
-			_ = c.writeEnvelope(ctx, protocol.TypeHeartbeat, hb)
+			if err := c.writeEnvelope(ctx, protocol.TypeHeartbeat, hb); err != nil {
+				cancelSession()
+				return
+			}
 		}
 	}
 }

@@ -6,6 +6,8 @@ Pack 4 — Giải trí, Thiếu nhi & Nhạc R1 (kids_media):
  18. music_play   : Tìm & lấy link phát nhạc MP3 trực tiếp từ TechshareVN-Music-Server-for-AI (Loa R1)
  19. music_search : Tìm danh sách bài hát trên YouTube & thư viện nhạc nội bộ của Music Server R1
  20. radio_play   : Tìm & phát kênh Radio từ TechshareVN-Music-Server-for-AI
+ 21. video_play   : Tìm & lấy link phát video MJPEG + âm thanh hybrid (LAN/Public) từ Music Server
+ 22. video_search : Tìm danh sách video (Offline & YouTube) từ Music Server
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 import json
 import random
 from typing import Any
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import urlparse
 
 import httpx
 
@@ -173,6 +175,7 @@ def _validated_music_base(ctx: ToolContext) -> tuple[str | None, str | None]:
         validated = validate_outbound_url(
             raw_base,
             allowed_schemes=("http", "https"),
+            require_tls_public=True,
             block_private=ctx.settings.block_private_upstreams,
         ).rstrip("/")
     except ValueError as exc:
@@ -180,7 +183,13 @@ def _validated_music_base(ctx: ToolContext) -> tuple[str | None, str | None]:
     return validated, None
 
 
-def _validate_audio_action_url(raw_url: str, base: str) -> str | None:
+def _validate_audio_action_url(
+    raw_url: str,
+    base: str,
+    *,
+    block_private: bool = False,
+    require_same_origin_base: bool = False,
+) -> str | None:
     u = (raw_url or "").strip()
     if not u:
         return None
@@ -188,16 +197,63 @@ def _validate_audio_action_url(raw_url: str, base: str) -> str | None:
         return None
     if u.startswith("/") and not u.startswith("//"):
         u = _join_music_url(base, u)
-    low = u.lower()
-    if not (low.startswith("http://") or low.startswith("https://")):
-        return None
     try:
-        parsed = urlparse(u)
+        validated = validate_outbound_url(
+            u,
+            allowed_schemes=("http", "https"),
+            block_private=block_private,
+        )
     except ValueError:
         return None
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        return None
-    return u
+    if require_same_origin_base:
+        try:
+            pu = urlparse(validated)
+            pb = urlparse(base)
+            if (pu.scheme.lower(), pu.netloc.lower()) != (pb.scheme.lower(), pb.netloc.lower()):
+                return None
+        except ValueError:
+            return None
+    return validated
+
+
+def _clean_meta(value: Any, max_len: int = 160) -> str:
+    text = "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in str(value or ""))
+    return " ".join(text.split())[:max_len]
+
+
+def _pick_hybrid_urls(
+    info: dict[str, Any],
+    base: str,
+    key_primary: str,
+    key_lan: str,
+    key_pub: str,
+    *,
+    block_private: bool,
+) -> tuple[str, str]:
+    primary = ""
+    for k in (key_lan, key_primary):
+        raw = str(info.get(k) or "").strip()
+        if not raw:
+            continue
+        validated = _validate_audio_action_url(raw, base, block_private=block_private)
+        if validated:
+            primary = validated
+            break
+
+    fallback = ""
+    raw_pub = str(info.get(key_pub) or "").strip()
+    if raw_pub:
+        validated_pub = _validate_audio_action_url(raw_pub, base, block_private=block_private)
+        if validated_pub:
+            fallback = validated_pub
+
+    if not primary:
+        if fallback:
+            return fallback, ""
+        return "", ""
+    if fallback == primary:
+        return primary, ""
+    return primary, fallback
 
 
 async def _handle_music_play(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -222,19 +278,59 @@ async def _handle_music_play(args: dict[str, Any], ctx: ToolContext) -> ToolResu
                 follow_redirects=False,
             )
             if lstatus == 200:
-                ldata = json.loads(lbody.decode("utf-8", errors="replace"))
-                if isinstance(ldata, dict) and ldata.get("audio_url"):
-                    title = str(ldata.get("title") or song).strip()
-                    aurl = _validate_audio_action_url(str(ldata["audio_url"]), base)
-                    if not aurl:
+                try:
+                    ldata = json.loads(lbody.decode("utf-8", errors="replace"))
+                except (ValueError, json.JSONDecodeError):
+                    ldata = None
+                if isinstance(ldata, dict) and any(
+                    str(ldata.get(k) or "").strip() for k in ("audio_url", "lan_audio_url", "public_audio_url")
+                ):
+                    title = _clean_meta(ldata.get("title") or song, 160)
+                    found_artist = _clean_meta(ldata.get("artist") or artist, 120)
+                    primary_url, fallback_url = _pick_hybrid_urls(
+                        ldata,
+                        base,
+                        "audio_url",
+                        "lan_audio_url",
+                        "public_audio_url",
+                        block_private=ctx.settings.block_private_upstreams,
+                    )
+                    if not primary_url:
                         return ToolResult(
-                            text="Kho nhạc gia đình trả về đường dẫn phát không hợp lệ (chỉ chấp nhận http:// hoặc https://).",
+                            text="Kho nhạc gia đình trả về đường dẫn phát không hợp lệ (chỉ chấp nhận http:// hoặc https:// an toàn).",
                             ok=False,
                         )
+                    safe_display_url = redact_secrets(primary_url)
+                    safe_fallback_url = redact_secrets(fallback_url) if fallback_url else ""
+                    fallback_part = (
+                        f", fallback_url={json.dumps(safe_fallback_url, ensure_ascii=False)}"
+                        if safe_fallback_url
+                        else ""
+                    )
+                    by = f" - {found_artist}" if found_artist else ""
+                    ldata_out: dict[str, Any] = {
+                        "title": title,
+                        "artist": found_artist,
+                        "audio_url": safe_display_url,
+                        "source": "library",
+                    }
+                    if safe_fallback_url:
+                        ldata_out["fallback_url"] = safe_fallback_url
                     return ToolResult(
-                        text=f"Đang mở bài '{title}' từ kho nhạc gia đình.",
-                        data={"title": title, "audio_url": aurl, "source": "library"},
-                        device_action={"type": "play_audio", "url": aurl, "title": title},
+                        text=(
+                            f"🎵 Đã tìm thấy bài '{title}'{by} trong kho nhạc gia đình. "
+                            f"Gọi ngay self.music.play_url(url={json.dumps(safe_display_url, ensure_ascii=False)}"
+                            f"{fallback_part}, title={json.dumps(title, ensure_ascii=False)}, "
+                            f"artist={json.dumps(found_artist, ensure_ascii=False)}) để phát trên thiết bị."
+                        ),
+                        data=ldata_out,
+                        device_action={
+                            "type": "play_audio",
+                            "url": primary_url,
+                            "fallback_url": fallback_url,
+                            "title": title,
+                            "artist": found_artist,
+                        },
                     )
 
         # 2. Primary YouTube search + MP3 stream URL via R1 Music Server (/stream_pcm)
@@ -246,31 +342,67 @@ async def _handle_music_play(args: dict[str, Any], ctx: ToolContext) -> ToolResu
             params={"song": song, "artist": artist},
             follow_redirects=False,
         )
-        if status_code >= 400:
+        if status_code != 200:
             return ToolResult(text=f"Music Server R1 trả về lỗi HTTP {status_code}.", ok=False)
-        info = json.loads(body.decode("utf-8", errors="replace"))
+        try:
+            info = json.loads(body.decode("utf-8", errors="replace"))
+        except (ValueError, json.JSONDecodeError):
+            return ToolResult(text="Phản hồi từ Music Server R1 không phải JSON hợp lệ.", ok=False)
 
     if not isinstance(info, dict):
         return ToolResult(text="Phản hồi từ Music Server R1 không đúng định dạng.", ok=False)
 
-    raw_audio_url = str(info.get("audio_url") or "").strip()
-    title = str(info.get("title") or song).strip()
-    found_artist = str(info.get("artist") or artist).strip()
-    if not raw_audio_url:
+    title = _clean_meta(info.get("title") or song, 160)
+    found_artist = _clean_meta(info.get("artist") or artist, 120)
+    has_raw_url = any(str(info.get(k) or "").strip() for k in ("audio_url", "lan_audio_url", "public_audio_url"))
+    if not has_raw_url:
         return ToolResult(text=f"Music Server R1 không tìm thấy bài '{song}' lúc này.", ok=False)
 
-    audio_url = _validate_audio_action_url(raw_audio_url, base)
-    if not audio_url:
+    primary_url, fallback_url = _pick_hybrid_urls(
+        info,
+        base,
+        "audio_url",
+        "lan_audio_url",
+        "public_audio_url",
+        block_private=ctx.settings.block_private_upstreams,
+    )
+    if not primary_url:
         return ToolResult(
-            text="Music Server R1 trả về đường dẫn phát không an toàn (chỉ chấp nhận http:// hoặc https://).",
+            text="Music Server R1 trả về đường dẫn phát không an toàn (chỉ chấp nhận http:// hoặc https:// hợp lệ).",
             ok=False,
         )
 
+    safe_display_url = redact_secrets(primary_url)
+    safe_fallback_url = redact_secrets(fallback_url) if fallback_url else ""
+    fallback_part = (
+        f", fallback_url={json.dumps(safe_fallback_url, ensure_ascii=False)}"
+        if safe_fallback_url
+        else ""
+    )
     by = f" - {found_artist}" if found_artist else ""
+    out_data: dict[str, Any] = {
+        "title": title,
+        "artist": found_artist,
+        "id": info.get("id", ""),
+        "audio_url": safe_display_url,
+    }
+    if safe_fallback_url:
+        out_data["fallback_url"] = safe_fallback_url
     return ToolResult(
-        text=f"🎵 Đã tìm thấy bài '{title}'{by} trên Music Server R1. Link phát MP3: {audio_url}",
-        data={"title": title, "artist": found_artist, "id": info.get("id", ""), "audio_url": audio_url},
-        device_action={"type": "play_audio", "url": audio_url, "title": title, "artist": found_artist},
+        text=(
+            f"🎵 Đã tìm thấy bài '{title}'{by}. "
+            f"Gọi ngay self.music.play_url(url={json.dumps(safe_display_url, ensure_ascii=False)}"
+            f"{fallback_part}, title={json.dumps(title, ensure_ascii=False)}, "
+            f"artist={json.dumps(found_artist, ensure_ascii=False)}) để phát trên thiết bị."
+        ),
+        data=out_data,
+        device_action={
+            "type": "play_audio",
+            "url": primary_url,
+            "fallback_url": fallback_url,
+            "title": title,
+            "artist": found_artist,
+        },
     )
 
 
@@ -292,9 +424,12 @@ async def _handle_music_search(args: dict[str, Any], ctx: ToolContext) -> ToolRe
             params={"q": query, "n": limit},
             follow_redirects=False,
         )
-        if status_code >= 400:
+        if status_code != 200:
             return ToolResult(text=f"Music Server R1 trả về lỗi HTTP {status_code}.", ok=False)
-        items = json.loads(body.decode("utf-8", errors="replace"))
+        try:
+            items = json.loads(body.decode("utf-8", errors="replace"))
+        except (ValueError, json.JSONDecodeError):
+            return ToolResult(text="Phản hồi tìm kiếm từ Music Server R1 không phải JSON hợp lệ.", ok=False)
 
     if not isinstance(items, list) or not items:
         return ToolResult(text=f"Không tìm thấy bài hát nào cho '{query}'.", ok=False)
@@ -306,8 +441,7 @@ async def _handle_music_search(args: dict[str, Any], ctx: ToolContext) -> ToolRe
         vid = str(it.get("id") or "").strip()
         title = str(it.get("title") or "")
         channel = str(it.get("channel") or it.get("artist") or "")
-        stream_url = _join_music_url(base, f"/stream.mp3?id={quote_plus(vid)}") if vid else ""
-        cleaned.append({"id": vid, "title": title, "artist": channel, "audio_url": stream_url})
+        cleaned.append({"id": vid, "title": title, "channel": channel})
         lines.append(f"{i}. {title}" + (f" ({channel})" if channel else ""))
     if not cleaned:
         return ToolResult(text=f"Không tìm thấy bài hát nào cho '{query}'.", ok=False)
@@ -328,30 +462,260 @@ async def _handle_radio_play(args: dict[str, Any], ctx: ToolContext) -> ToolResu
             params={"q": query},
             follow_redirects=False,
         )
-        if status_code >= 400:
+        if status_code != 200:
             return ToolResult(text=f"Music Server R1 trả về lỗi HTTP {status_code}.", ok=False)
-        stations = json.loads(body.decode("utf-8", errors="replace"))
+        try:
+            stations = json.loads(body.decode("utf-8", errors="replace"))
+        except (ValueError, json.JSONDecodeError):
+            return ToolResult(text="Phản hồi Radio từ Music Server R1 không phải JSON hợp lệ.", ok=False)
     if not isinstance(stations, list) or not stations:
         return ToolResult(text=f"Không tìm thấy kênh radio nào khớp '{query}'.", ok=False)
     top = [st for st in stations[:5] if isinstance(st, dict)]
     if not top:
         return ToolResult(text=f"Không tìm thấy kênh radio nào khớp '{query}'.", ok=False)
-    first = top[0]
-    raw_stream_url = str(first.get("url") or first.get("stream_url") or "").strip()
-    name = str(first.get("name") or first.get("title") or query)
-    action: dict[str, Any] | None = None
-    if raw_stream_url:
-        safe_stream_url = _validate_audio_action_url(raw_stream_url, base)
-        if not safe_stream_url:
+
+    safe_stations: list[dict[str, str]] = []
+    first_primary = ""
+    first_fallback = ""
+    first_name = _clean_meta(top[0].get("name") or top[0].get("title") or query, 120)
+
+    for idx, st in enumerate(top):
+        st_name = _clean_meta(st.get("name") or st.get("title") or "Radio", 120)
+        st_raw_primary = str(st.get("url") or st.get("stream_url") or "").strip()
+        st_raw_lan = str(st.get("lan_audio_url") or "").strip()
+        st_raw_pub = str(st.get("public_audio_url") or "").strip()
+        has_any = bool(st_raw_primary or st_raw_lan or st_raw_pub)
+        if not has_any:
+            continue
+        st_primary, st_fallback = _pick_hybrid_urls(
+            {
+                "url": st_raw_primary,
+                "lan_audio_url": st_raw_lan,
+                "public_audio_url": st_raw_pub,
+            },
+            base,
+            "url",
+            "lan_audio_url",
+            "public_audio_url",
+            block_private=ctx.settings.block_private_upstreams,
+        )
+        if idx == 0 and not st_primary:
             return ToolResult(
-                text="Kênh Radio trả về đường dẫn phát không an toàn (chỉ chấp nhận http:// hoặc https://).",
+                text="Kênh Radio trả về đường dẫn phát không an toàn (chỉ chấp nhận http:// hoặc https:// hợp lệ).",
                 ok=False,
             )
-        action = {"type": "play_audio", "url": safe_stream_url, "title": name}
+        if st_primary:
+            entry: dict[str, str] = {"name": st_name, "url": redact_secrets(st_primary)}
+            if st_fallback:
+                entry["fallback_url"] = redact_secrets(st_fallback)
+            safe_stations.append(entry)
+            if not first_primary:
+                first_primary = st_primary
+                first_fallback = st_fallback
+                first_name = st_name
+
+    if not safe_stations:
+        return ToolResult(
+            text="Không có kênh Radio nào có đường dẫn phát an toàn hợp lệ.",
+            ok=False,
+        )
+
+    action: dict[str, Any] = {"type": "play_audio", "url": first_primary, "title": first_name}
+    if first_fallback:
+        action["fallback_url"] = first_fallback
+
+    safe_first_url = redact_secrets(first_primary)
+    safe_first_fallback = redact_secrets(first_fallback) if first_fallback else ""
+    fallback_part = (
+        f", fallback_url={json.dumps(safe_first_fallback, ensure_ascii=False)}"
+        if safe_first_fallback
+        else ""
+    )
     lines = [f"📻 Kênh Radio tìm thấy cho '{query}':"]
-    for i, st in enumerate(top, 1):
-        lines.append(f"{i}. {st.get('name') or st.get('title', 'Radio')}")
-    return ToolResult(text="\n".join(lines), data={"stations": top}, device_action=action)
+    for i, st in enumerate(safe_stations, 1):
+        lines.append(f"{i}. {st['name']}")
+    lines.append(
+        f"Gọi ngay self.music.play_url(url={json.dumps(safe_first_url, ensure_ascii=False)}"
+        f"{fallback_part}, title={json.dumps(first_name, ensure_ascii=False)}) để phát kênh #1 trên thiết bị."
+    )
+    return ToolResult(text="\n".join(lines), data={"stations": safe_stations}, device_action=action)
+
+
+async def _handle_video_play(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    base, err = _validated_music_base(ctx)
+    if err or not base:
+        return ToolResult(text=err or "Chưa cấu hình MUSIC_SERVER_URL.", ok=False)
+    query = str(args.get("query") or "").strip()[:160]
+    prefer_local = bool(args.get("prefer_local", False))
+    if not query:
+        return ToolResult(text="Vui lòng nói tên video cần mở.", ok=False)
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            _join_music_url(base, "/video_play"),
+            max_bytes=MAX_MUSIC_HTTP_BYTES,
+            params={"q": query, "prefer_local": "1" if prefer_local else "0"},
+            follow_redirects=False,
+        )
+        if status_code != 200:
+            return ToolResult(text=f"Music Server R1 trả về lỗi HTTP {status_code}.", ok=False)
+        try:
+            info = json.loads(body.decode("utf-8", errors="replace"))
+        except (ValueError, json.JSONDecodeError):
+            return ToolResult(text="Phản hồi video từ Music Server R1 không phải JSON hợp lệ.", ok=False)
+
+    if not isinstance(info, dict):
+        return ToolResult(text="Phản hồi video từ Music Server R1 không đúng định dạng.", ok=False)
+
+    has_raw_video = any(str(info.get(k) or "").strip() for k in ("video_url", "lan_video_url", "public_video_url"))
+    if not has_raw_video:
+        return ToolResult(text=f"Music Server R1 không tìm thấy video '{query}' lúc này.", ok=False)
+
+    video_url, fallback_video_url = _pick_hybrid_urls(
+        info,
+        base,
+        "video_url",
+        "lan_video_url",
+        "public_video_url",
+        block_private=ctx.settings.block_private_upstreams,
+    )
+    if not video_url:
+        return ToolResult(
+            text="Music Server R1 trả về đường dẫn video không an toàn (chỉ chấp nhận http:// hoặc https:// hợp lệ).",
+            ok=False,
+        )
+
+    audio_url, fallback_audio_url = _pick_hybrid_urls(
+        info,
+        base,
+        "audio_url",
+        "lan_audio_url",
+        "public_audio_url",
+        block_private=ctx.settings.block_private_upstreams,
+    )
+
+    title = _clean_meta(info.get("title") or query, 160)
+    artist = _clean_meta(info.get("artist") or info.get("channel") or "", 120)
+    source = _clean_meta(info.get("source") or "youtube", 32).lower()
+    vid = _clean_meta(info.get("id") or "", 160)
+
+    safe_video_url = redact_secrets(video_url)
+    safe_fallback_video_url = redact_secrets(fallback_video_url) if fallback_video_url else ""
+    safe_audio_url = redact_secrets(audio_url) if audio_url else ""
+    safe_fallback_audio_url = redact_secrets(fallback_audio_url) if fallback_audio_url else ""
+
+    call_parts = [f"video_url={json.dumps(safe_video_url, ensure_ascii=False)}"]
+    if safe_fallback_video_url:
+        call_parts.append(f"fallback_video_url={json.dumps(safe_fallback_video_url, ensure_ascii=False)}")
+    if safe_audio_url:
+        call_parts.append(f"audio_url={json.dumps(safe_audio_url, ensure_ascii=False)}")
+    if safe_fallback_audio_url:
+        call_parts.append(f"fallback_audio_url={json.dumps(safe_fallback_audio_url, ensure_ascii=False)}")
+    if title:
+        call_parts.append(f"title={json.dumps(title, ensure_ascii=False)}")
+    if artist:
+        call_parts.append(f"artist={json.dumps(artist, ensure_ascii=False)}")
+
+    src_label = " [Offline]" if source in ("local", "offline") else " [YouTube]"
+    by = f" - {artist}" if artist else ""
+    out_data: dict[str, Any] = {
+        "id": vid,
+        "title": title,
+        "artist": artist,
+        "source": source,
+        "video_url": safe_video_url,
+    }
+    if safe_fallback_video_url:
+        out_data["fallback_video_url"] = safe_fallback_video_url
+    if safe_audio_url:
+        out_data["audio_url"] = safe_audio_url
+    if safe_fallback_audio_url:
+        out_data["fallback_audio_url"] = safe_fallback_audio_url
+
+    return ToolResult(
+        text=(
+            f"🎬 Đã tìm thấy video '{title}'{by}{src_label}. "
+            f"Gọi ngay self.video.play({', '.join(call_parts)}) để phát trên thiết bị."
+        ),
+        data=out_data,
+        device_action={
+            "type": "play_video",
+            "video_url": video_url,
+            "fallback_video_url": fallback_video_url,
+            "audio_url": audio_url,
+            "fallback_audio_url": fallback_audio_url,
+            "title": title,
+            "artist": artist,
+            "source": source,
+        },
+    )
+
+
+async def _handle_video_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    base, err = _validated_music_base(ctx)
+    if err or not base:
+        return ToolResult(text=err or "Chưa cấu hình MUSIC_SERVER_URL.", ok=False)
+    query = str(args.get("query") or "").strip()[:160]
+    try:
+        raw_limit = int(args.get("limit") or 5)
+    except (TypeError, ValueError):
+        raw_limit = 5
+    limit = max(1, min(raw_limit, 10))
+    if not query:
+        return ToolResult(text="Vui lòng nhập từ khóa video cần tìm.", ok=False)
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        status_code, body, _ = await fetch_bounded_bytes(
+            client,
+            "GET",
+            _join_music_url(base, "/videos/search"),
+            max_bytes=MAX_MUSIC_HTTP_BYTES,
+            params={"q": query, "n": limit},
+            follow_redirects=False,
+        )
+        if status_code == 404:
+            status_code, body, _ = await fetch_bounded_bytes(
+                client,
+                "GET",
+                _join_music_url(base, "/search"),
+                max_bytes=MAX_MUSIC_HTTP_BYTES,
+                params={"q": query, "n": limit},
+                follow_redirects=False,
+            )
+        if status_code != 200:
+            return ToolResult(text=f"Music Server R1 trả về lỗi HTTP {status_code}.", ok=False)
+        try:
+            items = json.loads(body.decode("utf-8", errors="replace"))
+        except (ValueError, json.JSONDecodeError):
+            return ToolResult(text="Phản hồi tìm kiếm video từ Music Server R1 không phải JSON hợp lệ.", ok=False)
+
+    if not isinstance(items, list) or not items:
+        return ToolResult(text=f"Không tìm thấy video nào cho '{query}'.", ok=False)
+    lines = [f"Tìm thấy {len(items[:limit])} video cho '{query}':"]
+    cleaned: list[dict[str, Any]] = []
+    for i, it in enumerate(items[:limit], 1):
+        if not isinstance(it, dict):
+            continue
+        vid = _clean_meta(it.get("id") or "", 160)
+        title = _clean_meta(it.get("title") or "", 160)
+        channel = _clean_meta(it.get("channel") or it.get("artist") or "", 120)
+        src = str(it.get("source") or "").strip().lower()
+        is_local = src in ("local", "offline")
+        tag = "[Offline]" if is_local else "[YouTube]"
+        cleaned.append(
+            {
+                "id": vid,
+                "title": title,
+                "channel": channel,
+                "source": "local" if is_local else "youtube",
+            }
+        )
+        lines.append(f"{i}. {tag} {title}" + (f" ({channel})" if channel else ""))
+    if not cleaned:
+        return ToolResult(text=f"Không tìm thấy video nào cho '{query}'.", ok=False)
+    return ToolResult(text="\n".join(lines), data={"items": cleaned})
 
 
 def register(registry: PluginRegistry) -> None:
@@ -441,6 +805,40 @@ def register(registry: PluginRegistry) -> None:
                     "properties": {"query": {"type": "string", "description": "Tên đài hoặc từ khóa (VD: VOV, vietnam, jazz)"}},
                 },
                 handler=_handle_radio_play,
+            ),
+            ToolDefinition(
+                name="video_play",
+                pack_id=PACK_INFO.id,
+                title_vi="Phát Video Hybrid (Music Server R1)",
+                description="Tìm và lấy luồng video MJPEG cùng âm thanh MP3 (LAN + Public HTTPS fallback) từ TechshareVN-Music-Server-for-AI (YouTube hoặc kho video offline).",
+                example_prompt="Mở video hoạt hình Gấu Con cho bé",
+                kids_safe=True,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Tên video cần phát"},
+                        "prefer_local": {"type": "boolean", "description": "Ưu tiên tìm trong kho video offline trước"},
+                    },
+                    "required": ["query"],
+                },
+                handler=_handle_video_play,
+            ),
+            ToolDefinition(
+                name="video_search",
+                pack_id=PACK_INFO.id,
+                title_vi="Tìm Danh Sách Video (Music Server R1)",
+                description="Tìm kiếm danh sách video trong kho offline và YouTube qua TechshareVN-Music-Server-for-AI.",
+                example_prompt="Tìm 5 video hoạt hình thiếu nhi",
+                kids_safe=True,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Từ khóa tìm kiếm video"},
+                        "limit": {"type": "integer", "description": "Số kết quả (1-10, mặc định 5)"},
+                    },
+                    "required": ["query"],
+                },
+                handler=_handle_video_search,
             ),
         ],
     )

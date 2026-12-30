@@ -41,17 +41,18 @@ type Credentials struct {
 
 // OfflineState holds cached policy, clock high-water anchor, and buffered offline telemetry.
 type OfflineState struct {
-	SchemaVersion     int                          `json:"schema_version"`
-	PolicyVersion     int64                        `json:"policy_version"`
-	CachedPolicy      *protocol.PolicySyncPayload  `json:"cached_policy,omitempty"`
-	ClockAnchor       clock.PersistedAnchor        `json:"clock_anchor"`
-	LastSeq           int64                        `json:"last_seq"`
-	LocalDate         string                       `json:"local_date"`
-	LocalUsedSeconds  int                          `json:"local_used_seconds"`
-	LocalStudySeconds int                          `json:"local_study_seconds"`
-	PendingUsage      []protocol.UsageDeltaPayload `json:"pending_usage,omitempty"`
-	PendingEvents     []protocol.EventPayload      `json:"pending_events,omitempty"`
-	UpdatedUTCEpoch   int64                        `json:"updated_utc_epoch"`
+	SchemaVersion         int                          `json:"schema_version"`
+	PolicyVersion         int64                        `json:"policy_version"`
+	LastPolicyServerEpoch int64                        `json:"last_policy_server_epoch,omitempty"`
+	CachedPolicy          *protocol.PolicySyncPayload  `json:"cached_policy,omitempty"`
+	ClockAnchor           clock.PersistedAnchor        `json:"clock_anchor"`
+	LastSeq               int64                        `json:"last_seq"`
+	LocalDate             string                       `json:"local_date"`
+	LocalUsedSeconds      int                          `json:"local_used_seconds"`
+	LocalStudySeconds     int                          `json:"local_study_seconds"`
+	PendingUsage          []protocol.UsageDeltaPayload `json:"pending_usage,omitempty"`
+	PendingEvents         []protocol.EventPayload      `json:"pending_events,omitempty"`
+	UpdatedUTCEpoch       int64                        `json:"updated_utc_epoch"`
 }
 
 type signedStateEnvelope struct {
@@ -67,15 +68,54 @@ func SaveCredentials(dataDir string, creds Credentials) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
+	_ = HardenDataPath(dataDir)
 	raw, err := json.Marshal(creds)
 	if err != nil {
 		return fmt.Errorf("marshal credentials: %w", err)
 	}
+	defer zeroBytes(raw)
 	sealed, err := DPAPIProtect(raw)
 	if err != nil {
 		return fmt.Errorf("dpapi protect credentials: %w", err)
 	}
 	return atomicWriteFile(config.CredentialsPath(dataDir), sealed, 0o600)
+}
+
+// ResealCredentialsToCurrentUser decrypts credentials.dpapi (machine- or user-scoped) and
+// re-seals it strictly to the current user account via DPAPIProtectUser (CRIT-03).
+// Called on --service startup under NT AUTHORITY\SYSTEM so no local non-SYSTEM user can
+// ever decrypt credentials.dpapi even if they copy the file.
+func ResealCredentialsToCurrentUser(path string) error {
+	target := strings.TrimSpace(path)
+	if target == "" {
+		return errors.New("empty credentials path")
+	}
+	if fi, err := os.Stat(target); err == nil && fi.IsDir() {
+		target = config.CredentialsPath(target)
+	}
+	sealed, err := os.ReadFile(target)
+	if err != nil {
+		return err
+	}
+	raw, err := DPAPIUnprotect(sealed)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStateTampered, err)
+	}
+	defer zeroBytes(raw)
+
+	var creds Credentials
+	if err := json.Unmarshal(raw, &creds); err != nil {
+		return fmt.Errorf("%w: invalid credentials json", ErrStateTampered)
+	}
+	if strings.TrimSpace(creds.AgentToken) == "" {
+		return ErrEmptyToken
+	}
+
+	resealed, err := DPAPIProtectUser(raw)
+	if err != nil {
+		return fmt.Errorf("dpapi user-protect credentials: %w", err)
+	}
+	return atomicWriteFile(target, resealed, 0o600)
 }
 
 // LoadCredentials decrypts and returns Credentials from dataDir/credentials.dpapi.
@@ -106,6 +146,7 @@ func SaveState(dataDir string, rawAgentToken string, state OfflineState) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
+	_ = HardenDataPath(dataDir)
 	state.SchemaVersion = StateSchemaVersion
 	if len(state.PendingUsage) > MaxPendingUsage {
 		state.PendingUsage = state.PendingUsage[len(state.PendingUsage)-MaxPendingUsage:]
@@ -126,9 +167,10 @@ func SaveState(dataDir string, rawAgentToken string, state OfflineState) error {
 	if err != nil {
 		return fmt.Errorf("marshal state envelope: %w", err)
 	}
-	sealed, err := DPAPIProtect(envBytes)
+	// CRIT-03: Seal offline state strictly with current-user DPAPI (SYSTEM user-scope under --service).
+	sealed, err := DPAPIProtectUser(envBytes)
 	if err != nil {
-		return fmt.Errorf("dpapi protect state: %w", err)
+		return fmt.Errorf("dpapi user-protect state: %w", err)
 	}
 	return atomicWriteFile(config.StatePath(dataDir), sealed, 0o600)
 }
@@ -173,18 +215,42 @@ func computeStateHMAC(rawAgentToken string, payload []byte) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
 func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	// CRIT-03: Use randomized temp filename instead of predictable dst+".tmp".
+	tmpFile, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
 		return err
 	}
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(tmp, perm)
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
+	_ = HardenDataPath(dst)
 	return nil
 }

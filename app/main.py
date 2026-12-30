@@ -34,9 +34,44 @@ from app.security import (
     _is_trusted_proxy_peer,
     is_misconfigured_public_mode,
     is_protected_mode,
+    redact_secrets,
 )
 
+
+class _RedactingLogFilter(logging.Filter):
+    """Scrub tokens, bot secrets, and bridge keys from log messages and args (HIGH-01)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_secrets(record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: (
+                        redact_secrets(v)
+                        if isinstance(v, str)
+                        else (redact_secrets(str(v)) if isinstance(v, BaseException) else v)
+                    )
+                    for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(
+                    redact_secrets(a)
+                    if isinstance(a, str)
+                    else (redact_secrets(str(a)) if isinstance(a, BaseException) else a)
+                    for a in record.args
+                )
+        return True
+
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+_redacting_filter = _RedactingLogFilter()
+_root_logger = logging.getLogger()
+_root_logger.addFilter(_redacting_filter)
+for _handler in _root_logger.handlers:
+    _handler.addFilter(_redacting_filter)
 logger = logging.getLogger("family_mcp.main")
 
 WEB_DIR = Path(__file__).parent / "web"

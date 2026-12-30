@@ -235,14 +235,26 @@ def test_sec03_sec12_sec26_modular_web_static_and_docker_compose_hardening(tmp_p
     portal_svc = compose["services"]["family-mcp-portal"]
     assert "ALL" in portal_svc["cap_drop"]
     assert "no-new-privileges:true" in portal_svc["security_opt"]
+    assert portal_svc.get("read_only") is True
     assert int(portal_svc["pids_limit"]) <= 128
+    assert all("./data:/data" != str(v) for v in portal_svc["volumes"])  # isolated from ./data/adguard
+
+    music_svc = compose["services"]["music-server"]
+    assert "ALL" in music_svc["cap_drop"]
+    assert "no-new-privileges:true" in music_svc["security_opt"]
+    assert int(music_svc["pids_limit"]) <= 128
 
     ag_svc = compose["services"]["adguard-home"]
     assert ag_svc["profiles"] == ["parental"]
     assert not ag_svc.get("privileged", False)
     assert ag_svc.get("network_mode") != "host"
+    assert ag_svc.get("read_only") is True
     assert "ALL" in ag_svc["cap_drop"]
     assert "no-new-privileges:true" in ag_svc["security_opt"]
+    # Patched against CVE-2026-32136 (CVSS 9.8 h2c auth bypass fixed in v0.107.73+)
+    m_ag = re.search(r"adguard/adguardhome:v(\d+)\.(\d+)\.(\d+)", str(ag_svc["image"]))
+    assert m_ag is not None, f"Unexpected AdGuard image: {ag_svc['image']}"
+    assert tuple(int(g) for g in m_ag.groups()) >= (0, 107, 73)
     ports_str = " ".join(str(p) for p in ag_svc["ports"])
     assert "127.0.0.1}:53:53" in ports_str  # safe VPS default, not 0.0.0.0:53
     assert "127.0.0.1}:${ADGUARD_ADMIN_PORT:-3080}:3000" in ports_str

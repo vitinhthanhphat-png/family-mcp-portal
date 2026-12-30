@@ -15,7 +15,7 @@ from typing import Any
 
 from app.core.plugin_base import ToolContext, ToolDefinition, ToolPackInfo, ToolResult
 from app.core.registry import PluginRegistry
-from app.security import validate_member_tag
+from app.security import resolve_effective_memory_tags, validate_member_tag
 
 PACK_INFO = ToolPackInfo(
     id="family_hub",
@@ -72,22 +72,51 @@ def _safe_active_member(ctx: ToolContext) -> str:
         return "chung"
 
 
+def _effective_allowed_tags(ctx: ToolContext) -> tuple[str, ...] | None:
+    return resolve_effective_memory_tags(
+        ctx.memory_scope,
+        _safe_active_member(ctx),
+        ctx.memory_allowed_members,
+        kids_mode=ctx.kids_mode,
+    )
+
+
 def _resolve_write_member(raw_tag: Any, ctx: ToolContext) -> str:
+    active = _safe_active_member(ctx)
     if ctx.kids_mode:
-        return _safe_active_member(ctx)
+        return active
+    allowed = _effective_allowed_tags(ctx)
     raw = str(raw_tag or "").strip()
+    if allowed is None:
+        return validate_member_tag(raw) if raw else active
     if not raw:
-        return _safe_active_member(ctx)
-    return validate_member_tag(raw)
+        return active if active in allowed else allowed[0]
+    req = validate_member_tag(raw)
+    if req not in allowed:
+        raise PermissionError(
+            f"Thiết bị này chỉ được phép lưu dữ liệu cho [{', '.join(allowed)}], không thể ghi vào '{req}'."
+        )
+    return req
 
 
-def _resolve_read_member(raw_tag: Any, ctx: ToolContext) -> str:
-    if ctx.kids_mode:
-        return _safe_active_member(ctx)
+def _resolve_read_allowed_members(raw_tag: Any, ctx: ToolContext) -> tuple[str, ...] | None:
+    allowed = _effective_allowed_tags(ctx)
     raw = str(raw_tag or "").strip()
+    if allowed is None:
+        if not raw:
+            return None
+        req = validate_member_tag(raw)
+        return (req,) if req == "chung" else (req, "chung")
     if not raw:
-        return ""
-    return validate_member_tag(raw)
+        return allowed
+    req = validate_member_tag(raw)
+    if req in allowed:
+        return (req,)
+    if ctx.kids_mode:
+        return allowed
+    raise PermissionError(
+        f"Thiết bị này không có quyền đọc dữ liệu của thành viên '{req}' (chỉ được phép: {', '.join(allowed)})."
+    )
 
 
 async def _handle_memory_save(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -103,7 +132,7 @@ async def _handle_memory_save(args: dict[str, Any], ctx: ToolContext) -> ToolRes
     try:
         member = _resolve_write_member(args.get("member_tag"), ctx)
         saved = ctx.db.save_memory(member, title, content, category)
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return ToolResult(text=str(exc), ok=False)
     return ToolResult(
         text=f"Đã lưu ghi nhớ cho [{saved['member_tag']}] — {saved['title']}: {saved['content']}",
@@ -114,10 +143,10 @@ async def _handle_memory_save(args: dict[str, Any], ctx: ToolContext) -> ToolRes
 async def _handle_memory_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     query = str(args.get("query") or "").strip()[:MAX_QUERY_LEN]
     try:
-        member = _resolve_read_member(args.get("member_tag"), ctx)
-    except ValueError as exc:
+        allowed_read = _resolve_read_allowed_members(args.get("member_tag"), ctx)
+    except (ValueError, PermissionError) as exc:
         return ToolResult(text=str(exc), ok=False)
-    items = ctx.db.search_memories(query=query, member_tag=member, limit=8)
+    items = ctx.db.search_memories(query=query, allowed_members=allowed_read, limit=8)
     if not items:
         return ToolResult(
             text="Chưa có ghi nhớ nào phù hợp trong sổ tay gia đình.",
@@ -138,9 +167,13 @@ async def _handle_memory_delete(args: dict[str, Any], ctx: ToolContext) -> ToolR
     mem_id = str(args.get("memory_id") or "").strip()[:64]
     if not mem_id:
         return ToolResult(text="Vui lòng cung cấp memory_id cần xóa.", ok=False)
-    ok = ctx.db.delete_memory(mem_id)
+    allowed = _effective_allowed_tags(ctx)
+    ok = ctx.db.delete_memory(mem_id, allowed_members=allowed)
     if not ok:
-        return ToolResult(text=f"Không tìm thấy ghi nhớ '{mem_id}'.", ok=False)
+        return ToolResult(
+            text=f"Không tìm thấy ghi nhớ '{mem_id}' hoặc thiết bị không có quyền xóa ghi nhớ này.",
+            ok=False,
+        )
     return ToolResult(text=f"Đã xóa ghi nhớ {mem_id}.", data={"deleted": mem_id})
 
 
@@ -160,7 +193,7 @@ async def _handle_reminders(args: dict[str, Any], ctx: ToolContext) -> ToolResul
         try:
             member = _resolve_write_member(args.get("member_tag"), ctx)
             rem = ctx.db.add_reminder(title=title, due_text=due, member_tag=member, repeat_rule=repeat)
-        except ValueError as exc:
+        except (ValueError, PermissionError) as exc:
             return ToolResult(text=str(exc), ok=False)
         when = f" lúc {due}" if due else ""
         return ToolResult(text=f"Đã thêm lời nhắc cho [{rem['member_tag']}]: {rem['title']}{when}.", data=rem)
@@ -171,18 +204,24 @@ async def _handle_reminders(args: dict[str, Any], ctx: ToolContext) -> ToolResul
             return ToolResult(text="Không tìm thấy lời nhắc cần đánh dấu hoàn thành.", ok=False)
         if ctx.kids_mode:
             active = _safe_active_member(ctx)
-            completed = ctx.db.complete_reminder(rid, allowed_members=(active, "chung"))
+            if active == "chung":
+                return ToolResult(
+                    text="Chế độ Trẻ em không được phép đánh dấu hoàn thành lời nhắc chung của gia đình.",
+                    ok=False,
+                )
+            allowed: tuple[str, ...] | None = (active,)
         else:
-            completed = ctx.db.complete_reminder(rid)
+            allowed = _effective_allowed_tags(ctx)
+        completed = ctx.db.complete_reminder(rid, allowed_members=allowed)
         if not completed:
-            return ToolResult(text="Không tìm thấy lời nhắc cần đánh dấu hoàn thành.", ok=False)
+            return ToolResult(text="Không tìm thấy lời nhắc cần đánh dấu hoàn thành (hoặc ngoài phạm vi thiết bị).", ok=False)
         return ToolResult(text=f"Đã đánh dấu hoàn thành lời nhắc {rid}.", data={"done": rid})
 
     try:
-        list_member = _resolve_read_member(args.get("member_tag"), ctx)
-    except ValueError as exc:
+        allowed_read = _resolve_read_allowed_members(args.get("member_tag"), ctx)
+    except (ValueError, PermissionError) as exc:
         return ToolResult(text=str(exc), ok=False)
-    items = ctx.db.list_reminders(include_done=False, member_tag=list_member)
+    items = ctx.db.list_reminders(include_done=False, allowed_members=allowed_read)
     if not items:
         return ToolResult(text="Hiện không có lời nhắc nào đang chờ.", data={"items": []})
     lines = ["Danh sách lời nhắc của gia đình:"]
@@ -210,6 +249,11 @@ async def _handle_shopping_meal(args: dict[str, Any], ctx: ToolContext) -> ToolR
         return ToolResult(text=f"Đã thêm vào danh sách đi chợ: {saved['item']}" + (f" ({qty})" if qty else "") + ".", data=saved)
 
     if action == "done":
+        if ctx.kids_mode:
+            return ToolResult(
+                text="Chế độ Trẻ em không được phép gạch xóa danh sách đi chợ của gia đình.",
+                ok=False,
+            )
         target = str(args.get("item") or args.get("item_id") or "").strip()
         if not target:
             return ToolResult(text="Vui lòng nêu tên món đã mua xong.", ok=False)
@@ -217,7 +261,7 @@ async def _handle_shopping_meal(args: dict[str, Any], ctx: ToolContext) -> ToolR
             return ToolResult(text=f"Tên món quá dài (tối đa {MAX_ITEM_LEN} ký tự).", ok=False)
         cnt = ctx.db.mark_shopping_done(target)
         return ToolResult(
-            text=f"Đã gạch {cnt} món '{target}' khỏi danh sách cần mua." if cnt else f"Không tìm thấy '{target}' trong danh sách.",
+            text=f"Đã gạch {cnt} món '{target}' khỏi danh sách cần mua." if cnt else f"Không tìm thấy hoặc từ khóa quá chung chung cho '{target}' trong danh sách.",
             ok=cnt > 0,
             data={"marked": cnt},
         )

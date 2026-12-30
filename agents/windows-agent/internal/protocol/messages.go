@@ -63,16 +63,20 @@ const (
 	TamperUIHelperKilled    = "ui_helper_killed"
 
 	DefaultCommandCacheCap = 256
+	MaxCommandTTLSec       = 600
 )
 
 var (
-	ErrUnsupportedAction  = errors.New("unsupported_action")
-	ErrInvalidCommandID   = errors.New("invalid_cmd_id")
-	ErrCommandExpired     = errors.New("command_expired")
-	ErrReplayCommand      = errors.New("duplicate_cmd_id")
-	ErrInvalidPolicyHMAC  = errors.New("invalid_policy_hmac")
-	ErrPolicyDowngrade    = errors.New("policy_version_downgrade")
-	ErrInvalidProtocolVer = errors.New("unsupported_protocol_version")
+	ErrUnsupportedAction   = errors.New("unsupported_action")
+	ErrInvalidCommandID    = errors.New("invalid_cmd_id")
+	ErrCommandExpired      = errors.New("command_expired")
+	ErrCommandExpiryTooFar = errors.New("command_expiry_too_far")
+	ErrInvalidCommandHMAC  = errors.New("invalid_cmd_hmac")
+	ErrReplayCommand       = errors.New("duplicate_cmd_id")
+	ErrInvalidPolicyHMAC   = errors.New("invalid_policy_hmac")
+	ErrPolicyDowngrade     = errors.New("policy_version_downgrade")
+	ErrPolicyReplay        = errors.New("policy_server_epoch_rollback")
+	ErrInvalidProtocolVer  = errors.New("unsupported_protocol_version")
 )
 
 var allowedActions = map[string]struct{}{
@@ -126,6 +130,31 @@ func NewMessageID() string {
 	return "msg_" + hex.EncodeToString(b[:])
 }
 
+// NewBootID generates a random per-boot session identifier included in hello & usage_delta.
+func NewBootID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("boot_%d", time.Now().UTC().UnixNano())
+	}
+	return fmt.Sprintf("boot_%d_%s", time.Now().UTC().Unix(), hex.EncodeToString(b[:]))
+}
+
+// TruncateUTF8 truncates s to at most maxRunes Unicode code points without ever splitting
+// multi-byte UTF-8 sequences (such as Vietnamese diacritics) (LOW-04).
+func TruncateUTF8(s string, maxRunes int) string {
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 // PairRequest is sent to POST /api/agent/pair.
 type PairRequest struct {
 	PairingCode  string `json:"pairing_code"`
@@ -154,6 +183,7 @@ type HelloPayload struct {
 	OSInfo          string `json:"os_info"`
 	PolicyVersion   int64  `json:"policy_version"`
 	ProtocolVersion int    `json:"protocol_version"`
+	BootID          string `json:"boot_id,omitempty"`
 	IsAdminUser     bool   `json:"is_admin_user,omitempty"`
 }
 
@@ -293,6 +323,7 @@ type PolicyAckPayload struct {
 // SEC-24: AppDeltas contains ONLY sanitized executable names (.exe), NEVER window titles or screenshots.
 type UsageDeltaPayload struct {
 	Seq             int64          `json:"seq"`
+	BootID          string         `json:"boot_id,omitempty"`
 	DateLocal       string         `json:"date_local"`
 	WindowSec       int            `json:"window_sec"`
 	ActiveDeltaSec  int            `json:"active_delta_sec"`
@@ -339,6 +370,7 @@ type CommandPayload struct {
 	TTLSeconds      int            `json:"ttl_seconds,omitempty"`
 	PolicyVersion   int64          `json:"policy_version"`
 	Params          map[string]any `json:"params,omitempty"`
+	CmdHMAC         string         `json:"cmd_hmac,omitempty"`
 }
 
 // EffectiveExpiresUTC returns the command expiration epoch from expires_utc_epoch or expires_at.
@@ -434,6 +466,68 @@ func VerifyPolicySync(rawPayload []byte, rawAgentToken string, currentVersion in
 	}
 	p.Normalize()
 	return &p, nil
+}
+
+// VerifyPolicySyncWithEpoch verifies policy_hmac, monotonic policy_version, and monotonic
+// server_utc_epoch >= lastServerEpoch to prevent same-version replay attacks (MED-03).
+func VerifyPolicySyncWithEpoch(rawPayload []byte, rawAgentToken string, currentVersion int64, lastServerEpoch int64) (*PolicySyncPayload, error) {
+	p, err := VerifyPolicySync(rawPayload, rawAgentToken, currentVersion)
+	if err != nil {
+		return nil, err
+	}
+	if lastServerEpoch > 0 && p.ServerUTCEpoch < lastServerEpoch {
+		return nil, fmt.Errorf("%w: incoming=%d last=%d", ErrPolicyReplay, p.ServerUTCEpoch, lastServerEpoch)
+	}
+	return p, nil
+}
+
+// ComputeCommandHMAC computes HMAC-SHA256(key=sha256_hex(rawAgentToken), data=canonical_json_without_cmd_hmac).
+func ComputeCommandHMAC(rawPayload []byte, rawAgentToken string, ensureASCII bool) (string, error) {
+	if rawAgentToken == "" {
+		return "", errors.New("empty agent token")
+	}
+	canon, err := CanonicalJSON(rawPayload, "cmd_hmac", ensureASCII)
+	if err != nil {
+		return "", err
+	}
+	key := []byte(TokenHashHex(rawAgentToken))
+	mac := hmac.New(sha256.New, key)
+	mac.Write(canon)
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+// VerifyCommandHMAC verifies cmd_hmac on a CommandPayload whenever present (MED-03).
+// When cmd_hmac is empty (omitted by older server builds), returns nil for compatibility.
+func VerifyCommandHMAC(rawPayload []byte, rawAgentToken string) error {
+	var cmd CommandPayload
+	if err := json.Unmarshal(rawPayload, &cmd); err != nil {
+		return fmt.Errorf("decode command: %w", err)
+	}
+	sig := strings.ToLower(strings.TrimSpace(cmd.CmdHMAC))
+	if sig == "" {
+		return nil
+	}
+	if len(sig) != 64 {
+		return ErrInvalidCommandHMAC
+	}
+	sigBytes, err := hex.DecodeString(sig)
+	if err != nil {
+		return ErrInvalidCommandHMAC
+	}
+	for _, ensureASCII := range []bool{false, true} {
+		expectedHex, err := ComputeCommandHMAC(rawPayload, rawAgentToken, ensureASCII)
+		if err != nil {
+			return ErrInvalidCommandHMAC
+		}
+		expectedBytes, err := hex.DecodeString(expectedHex)
+		if err != nil {
+			continue
+		}
+		if hmac.Equal(sigBytes, expectedBytes) {
+			return nil
+		}
+	}
+	return ErrInvalidCommandHMAC
 }
 
 // CanonicalJSON decodes raw JSON using exact numbers, optionally removes excludeTopKey at the root object,
@@ -626,6 +720,9 @@ func (g *CommandGuard) ValidateAndRecord(cmd CommandPayload, trustedNowUTC int64
 	exp := cmd.EffectiveExpiresUTC()
 	if exp <= 0 || exp < trustedNowUTC {
 		return ErrCommandExpired
+	}
+	if exp > trustedNowUTC+MaxCommandTTLSec {
+		return ErrCommandExpiryTooFar
 	}
 
 	g.mu.Lock()

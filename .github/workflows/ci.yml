@@ -16,10 +16,12 @@ jobs:
       contents: read
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -59,10 +61,12 @@ jobs:
         working-directory: agents/windows-agent
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: agents/windows-agent/go.mod
           cache-dependency-path: agents/windows-agent/go.sum
@@ -84,3 +88,38 @@ jobs:
           test -s /tmp/fmp-agent-windows-amd64.exe
           test -s /tmp/fmp-agent-windows-arm64.exe
           ls -lh /tmp/fmp-agent-windows-*.exe
+
+  security-advisory:
+    name: Dependency Vulnerability Audit (pip-audit & govulncheck)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: agents/windows-agent/go.mod
+          cache-dependency-path: agents/windows-agent/go.sum
+
+      - name: Run pip-audit on runtime requirements
+        continue-on-error: true
+        run: |
+          pip install --no-cache-dir pip-audit
+          pip-audit -r requirements.txt
+
+      - name: Run govulncheck on Windows Agent
+        continue-on-error: true
+        working-directory: agents/windows-agent
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...

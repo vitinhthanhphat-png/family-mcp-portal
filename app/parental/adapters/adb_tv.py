@@ -14,6 +14,8 @@ import hashlib
 import logging
 import os
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -37,27 +39,40 @@ except ImportError:
 
 MAX_ADB_OUTPUT_BYTES = 65536
 _WAKEFULNESS_RE = re.compile(r"mWakefulness\s*=\s*(\w+)")
-_FOCUS_PKG_RE = re.compile(
-    r"(?:mCurrentFocus|mFocusedApp|topResumedActivity)[^\n]*?\b([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)/"
-)
+_PKG_PREFIX_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+$")
+_TOKEN_SPLIT_RE = re.compile(r"[\s{}()\[\],]+")
 
 
 def parse_adb_probe_output(power_output: str, focus_output: str) -> dict[str, Any]:
-    """Pure parser for Android TV dumpsys power & window/activity focus output."""
-    m_wake = _WAKEFULNESS_RE.search(power_output or "")
+    """Pure linear-time parser for Android TV dumpsys power & window/activity focus output (HIGH-03)."""
+    m_wake = _WAKEFULNESS_RE.search((power_output or "")[:MAX_ADB_OUTPUT_BYTES])
     wake_state = m_wake.group(1) if m_wake else "Unknown"
     awake = wake_state.lower() == "awake"
 
     fg_pkg = ""
-    for m in _FOCUS_PKG_RE.finditer(focus_output or ""):
-        cand = m.group(1)
-        if cand and not cand.startswith("com.android.systemui"):
-            fg_pkg = cand
+    fallback_pkg = ""
+    for raw_line in (focus_output or "")[:MAX_ADB_OUTPUT_BYTES].splitlines():
+        if (
+            "mCurrentFocus" not in raw_line
+            and "mFocusedApp" not in raw_line
+            and "topResumedActivity" not in raw_line
+        ):
+            continue
+        line = raw_line[:512]
+        for token in _TOKEN_SPLIT_RE.split(line):
+            if "/" not in token:
+                continue
+            cand = token.split("/", 1)[0]
+            if _PKG_PREFIX_RE.fullmatch(cand):
+                if not cand.startswith("com.android.systemui"):
+                    fg_pkg = cand
+                    break
+                if not fallback_pkg:
+                    fallback_pkg = cand
+        if fg_pkg:
             break
     if not fg_pkg:
-        m_any = _FOCUS_PKG_RE.search(focus_output or "")
-        if m_any:
-            fg_pkg = m_any.group(1)
+        fg_pkg = fallback_pkg
 
     return {
         "awake": awake,
@@ -80,6 +95,7 @@ class AdbTvAdapter:
         self._key_dir = settings.data_dir / "parental" / "adb"
         self._priv_path = self._key_dir / "adbkey"
         self._pub_path = self._key_dir / "adbkey.pub"
+        self._key_lock = threading.Lock()
 
     def is_available(self) -> bool:
         return bool(self._shell_runner is not None or ADB_SHELL_AVAILABLE)
@@ -95,24 +111,25 @@ class AdbTvAdapter:
 
     def ensure_rsa_keypair(self) -> tuple[Path, Path]:
         """Ensure ADB RSA keypair exists with strict 0700 dir / 0600 private key permissions (SEC-21)."""
-        self._key_dir.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
-            try:
-                os.chmod(self._key_dir, 0o700)
-            except OSError:
-                pass
-        if not self._priv_path.is_file() or not self._pub_path.is_file():
-            if not ADB_SHELL_AVAILABLE or keygen is None:
-                raise RuntimeError(
-                    "Thư viện adb-shell chưa có trong image hiện tại. Hãy cập nhật Docker Image lên v0.2.0+ để dùng ADB Android TV."
-                )
-            keygen(str(self._priv_path))
-        if os.name == "posix":
-            try:
-                os.chmod(self._priv_path, 0o600)
-            except OSError:
-                pass
-        return self._priv_path, self._pub_path
+        with self._key_lock:
+            self._key_dir.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                try:
+                    os.chmod(self._key_dir, 0o700)
+                except OSError:
+                    pass
+            if not self._priv_path.is_file() or not self._pub_path.is_file():
+                if not ADB_SHELL_AVAILABLE or keygen is None:
+                    raise RuntimeError(
+                        "Thư viện adb-shell chưa có trong image hiện tại. Hãy cập nhật Docker Image lên v0.2.0+ để dùng ADB Android TV."
+                    )
+                keygen(str(self._priv_path))
+            if os.name == "posix":
+                try:
+                    os.chmod(self._priv_path, 0o600)
+                except OSError:
+                    pass
+            return self._priv_path, self._pub_path
 
     def get_public_key_fingerprint(self) -> str:
         """Return non-sensitive SHA-256 fingerprint of ADB public key (never exposes private key)."""
@@ -141,8 +158,35 @@ class AdbTvAdapter:
         pub_txt = pub_path.read_text(encoding="utf-8")
         signer = PythonRSASigner(pub_txt, priv_txt)
         dev = AdbDeviceTcp(clean_ip, clean_port, default_transport_timeout_s=timeout_s)
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
         try:
             dev.connect(rsa_keys=[signer], auth_timeout_s=min(15.0, max(timeout_s, 5.0)))
+            if hasattr(dev, "streaming_shell"):
+                chunks: list[str] = []
+                total_bytes = 0
+                for chunk in dev.streaming_shell(cmd, read_timeout_s=timeout_s):
+                    if time.monotonic() > deadline:
+                        break
+                    s_chunk = (
+                        chunk.decode("utf-8", errors="replace")
+                        if isinstance(chunk, (bytes, bytearray))
+                        else str(chunk or "")
+                    )
+                    if not s_chunk:
+                        continue
+                    remaining = MAX_ADB_OUTPUT_BYTES - total_bytes
+                    if remaining <= 0:
+                        break
+                    raw_chunk = s_chunk.encode("utf-8")
+                    if len(raw_chunk) > remaining:
+                        s_chunk = raw_chunk[:remaining].decode("utf-8", errors="ignore")
+                        total_bytes = MAX_ADB_OUTPUT_BYTES
+                    else:
+                        total_bytes += len(raw_chunk)
+                    chunks.append(s_chunk)
+                    if total_bytes >= MAX_ADB_OUTPUT_BYTES:
+                        break
+                return "".join(chunks)
             out = dev.shell(cmd, read_timeout_s=timeout_s)
             return str(out or "")[:MAX_ADB_OUTPUT_BYTES]
         finally:

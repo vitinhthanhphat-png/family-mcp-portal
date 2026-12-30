@@ -41,6 +41,7 @@ MAX_CHEM_MULTIPLIER = 1000
 MAX_CHEM_TOTAL_ATOMS = 100_000
 MAX_CHEM_NESTING = 8
 MAX_WIKI_HTTP_BYTES = 512 * 1024
+_MATH_SEM = asyncio.Semaphore(2)
 
 ATOMIC_MASS: dict[str, float] = {
     "H": 1.008, "He": 4.0026, "Li": 6.94, "Be": 9.0122, "B": 10.81, "C": 12.011,
@@ -70,7 +71,8 @@ async def _handle_math_solver(args: dict[str, Any], _ctx: ToolContext) -> ToolRe
         return ToolResult(text="Biến số chỉ hỗ trợ: x, y, z, t, n.", ok=False)
 
     try:
-        res = await asyncio.to_thread(solve_math_isolated, expr_raw, op, var_name, 4.0)
+        async with _MATH_SEM:
+            res = await asyncio.to_thread(solve_math_isolated, expr_raw, op, var_name, 4.0)
         return ToolResult(
             text=str(res.get("text") or ""),
             ok=bool(res.get("ok", True)),
@@ -148,6 +150,8 @@ async def _handle_science_calc(args: dict[str, Any], _ctx: ToolContext) -> ToolR
         except ValueError as exc:
             return ToolResult(text=str(exc), ok=False)
         mass = sum(ATOMIC_MASS[el] * cnt for el, cnt in counts.items())
+        if not math.isfinite(mass):
+            return ToolResult(text="Kết quả khối lượng mol vượt quá giới hạn số hữu hạn.", ok=False)
         parts = ", ".join(f"{el}×{cnt}" for el, cnt in counts.items())
         return ToolResult(
             text=f"Khối lượng mol của {formula} ({parts}) là M ≈ {mass:.2f} g/mol.",
@@ -163,19 +167,28 @@ async def _handle_science_calc(args: dict[str, Any], _ctx: ToolContext) -> ToolR
             return ToolResult(text="Tham số vật lý không hợp lệ.", ok=False)
         if not (math.isfinite(v1) and math.isfinite(v2)):
             return ToolResult(text="Tham số vật lý phải là số hữu hạn.", ok=False)
-        if kind == "speed" and v2 > 0:
-            v = v1 / v2
-            return ToolResult(text=f"Vận tốc v = s / t = {v1:g} / {v2:g} = {v:.3g} (đơn vị quãng đường/thời gian).", data={"v": v})
-        if kind == "ohm" and v2 > 0:
-            i_amp = v1 / v2
-            p_watt = v1 * i_amp
-            return ToolResult(
-                text=f"Định luật Ôm (U={v1:g}V, R={v2:g}Ω): Cường độ dòng điện I = {i_amp:.3g} A, công suất P = {p_watt:.3g} W.",
-                data={"I": i_amp, "P": p_watt},
-            )
-        if kind == "kinetic":
-            ke = 0.5 * v1 * (v2 ** 2)
-            return ToolResult(text=f"Động năng Wđ = 1/2 · m · v² = 0.5 × {v1:g} × {v2:g}² = {ke:.3g} J.", data={"ke": ke})
+        try:
+            if kind == "speed" and v2 > 0:
+                v = v1 / v2
+                if not math.isfinite(v):
+                    return ToolResult(text="Kết quả vận tốc vượt quá giới hạn số hữu hạn.", ok=False)
+                return ToolResult(text=f"Vận tốc v = s / t = {v1:g} / {v2:g} = {v:.3g} (đơn vị quãng đường/thời gian).", data={"v": v})
+            if kind == "ohm" and v2 > 0:
+                i_amp = v1 / v2
+                p_watt = v1 * i_amp
+                if not (math.isfinite(i_amp) and math.isfinite(p_watt)):
+                    return ToolResult(text="Kết quả định luật Ôm vượt quá giới hạn số hữu hạn.", ok=False)
+                return ToolResult(
+                    text=f"Định luật Ôm (U={v1:g}V, R={v2:g}Ω): Cường độ dòng điện I = {i_amp:.3g} A, công suất P = {p_watt:.3g} W.",
+                    data={"I": i_amp, "P": p_watt},
+                )
+            if kind == "kinetic":
+                ke = 0.5 * v1 * (v2 ** 2)
+                if not math.isfinite(ke):
+                    return ToolResult(text="Kết quả động năng vượt quá giới hạn số hữu hạn.", ok=False)
+                return ToolResult(text=f"Động năng Wđ = 1/2 · m · v² = 0.5 × {v1:g} × {v2:g}² = {ke:.3g} J.", data={"ke": ke})
+        except OverflowError:
+            return ToolResult(text="Kết quả vật lý vượt quá giới hạn số hữu hạn.", ok=False)
         return ToolResult(text="Vật lý hỗ trợ kind: speed (s, t), ohm (U, R), kinetic (m, v).", ok=False)
 
     return ToolResult(text="Môn học hỗ trợ: chemistry (tính khối lượng mol) hoặc physics (Vật lý cơ bản).", ok=False)

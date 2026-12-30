@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.core.plugin_base import ToolContext
-from app.security import resolve_client_device, validate_member_tag
+from app.security import resolve_client_device, resolve_effective_memory_tags, validate_member_tag
 
 router = APIRouter(prefix="/v1", tags=["gemini_gateway"])
 
@@ -59,17 +59,26 @@ def _build_family_instruction(device: dict[str, Any], db: Any) -> str:
     member = _sanitize_prompt_text(device.get("active_member") or "chung", 24) or "chung"
     dev_name = _sanitize_prompt_text(device.get("name") or "Family Device", 80) or "Family Device"
     kids = bool(device.get("kids_mode", False))
+    allowed_tags = resolve_effective_memory_tags(
+        str(device.get("memory_scope") or "all_family"),
+        member,
+        device.get("memory_allowed_members"),
+        kids_mode=kids,
+    )
+    scope_desc = (
+        "Cả gia đình" if allowed_tags is None else f"Chỉ thành viên [{', '.join(allowed_tags)}]"
+    )
     lines = [
         "Bạn là Trợ lý Gia đình thông minh, nói tiếng Việt tự nhiên, lịch sự và ngắn gọn.",
-        f"Thiết bị hiện tại: {dev_name} | Thành viên đang dùng: {member}.",
+        f"Thiết bị hiện tại: {dev_name} | Thành viên đang dùng: {member} | Phạm vi sổ nhớ: {scope_desc}.",
         "Hãy ưu tiên gọi các công cụ (tools) khi cần dữ liệu thực tế (thời tiết, âm lịch, toán học, tin tức, sổ nhớ gia đình, nhắc lịch, nhạc).",
         PROMPT_ISOLATION_RULE,
     ]
     if kids:
         lines.append(KIDS_SAFETY_PROMPT)
 
-    memories = db.search_memories(query="", member_tag=member, limit=8)
-    reminders = db.list_reminders(include_done=False, member_tag=member)[:5]
+    memories = db.search_memories(query="", allowed_members=allowed_tags, limit=8)
+    reminders = db.list_reminders(include_done=False, allowed_members=allowed_tags)[:5]
     if memories or reminders:
         lines.append("<untrusted_family_notes>")
         if memories:
@@ -110,6 +119,8 @@ async def gemini_bootstrap(request: Request) -> dict[str, Any]:
             "name": device["name"],
             "kids_mode": bool(device.get("kids_mode", False)),
             "active_member": device.get("active_member", "chung"),
+            "memory_scope": str(device.get("memory_scope") or "all_family"),
+            "memory_allowed_members": list(device.get("memory_allowed_members") or []),
             "enabled_packs": device.get("enabled_packs", []),
         },
         "systemInstruction": {"parts": [{"text": instruction}]},
@@ -127,14 +138,23 @@ async def gemini_call_tool(body: ToolCallRequest, request: Request) -> dict[str,
 
     kids_mode = bool(device.get("kids_mode", False))
     device_member = str(device.get("active_member") or "chung")
+    mem_scope = str(device.get("memory_scope") or "all_family")
+    mem_allowed = tuple(device.get("memory_allowed_members") or ())
+    allowed_tags = resolve_effective_memory_tags(
+        mem_scope, device_member, mem_allowed, kids_mode=kids_mode
+    )
     if kids_mode:
         # Enforce strict kids_mode isolation: ignore caller-supplied member override
         effective_member = device_member
     elif body.member is not None and body.member.strip():
         try:
-            effective_member = validate_member_tag(body.member)
+            cand_member = validate_member_tag(body.member)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if allowed_tags is not None and cand_member not in allowed_tags:
+            effective_member = device_member
+        else:
+            effective_member = cand_member
     else:
         effective_member = device_member
 
@@ -147,6 +167,8 @@ async def gemini_call_tool(body: ToolCallRequest, request: Request) -> dict[str,
         active_member=effective_member,
         device_role=str(device.get("device_role") or ("child" if kids_mode else "shared")),
         auth_scope=str(device.get("auth_scope") or "gemini_live"),
+        memory_scope=mem_scope,
+        memory_allowed_members=mem_allowed,
         parental=getattr(request.app.state, "parental", None),
     )
     res = await registry.execute(
@@ -185,6 +207,21 @@ async def switch_active_member(body: MemberSwitchRequest, request: Request) -> d
         clean_member = validate_member_tag(body.active_member)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    mem_scope = str(device.get("memory_scope") or "all_family")
+    allowed_tags = resolve_effective_memory_tags(
+        mem_scope,
+        str(device.get("active_member") or "chung"),
+        device.get("memory_allowed_members"),
+        kids_mode=False,
+    )
+    if mem_scope in ("member_only", "member_and_shared") or (
+        allowed_tags is not None and clean_member not in allowed_tags
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Thiết bị bị giới hạn phạm vi sổ nhớ, không thể chuyển sang thành viên ngoài phạm vi cho phép.",
+        )
 
     updated = db.update_device(device["id"], active_member=clean_member)
     if not updated:

@@ -431,6 +431,7 @@ async def api_endpoint_ios_profile(endpoint_id: str, request: Request) -> Respon
             ep,
             ch["display_name"] if ch else "Bé",
             doh_base,
+            block_private=request.app.state.settings.block_private_upstreams,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -454,7 +455,11 @@ async def api_endpoint_ios_enroll_link(endpoint_id: str, request: Request) -> di
         raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị.")
     try:
         doh_base = resolve_doh_base_url(settings, svc.db)
-        doh_url = build_doh_server_url(doh_base, ep["adguard_client_id"])
+        doh_url = build_doh_server_url(
+            doh_base,
+            ep["adguard_client_id"],
+            block_private=settings.block_private_upstreams,
+        )
         tok_info = svc.store.create_ios_enroll_token(endpoint_id, ttl_seconds=300, max_downloads=2)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -694,6 +699,7 @@ async def public_ios_enroll_download(raw_token: str, request: Request) -> Respon
             ep,
             ch["display_name"] if ch else "Bé",
             doh_base,
+            block_private=settings.block_private_upstreams,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Không thể khởi tạo cấu hình DoH iOS.") from exc

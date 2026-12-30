@@ -21,6 +21,11 @@ const (
 	DefaultPipeName = `\\.\pipe\FamilyMCP-Agent-IPC-v1`
 	MaxLineBytes    = 16 * 1024
 
+	// PipeDACL grants SYSTEM and Builtin Administrators full access, and Interactive Users
+	// explicit read/write/attributes/sync ONLY (0x0012019b — omits FILE_CREATE_PIPE_INSTANCE 0x0004) (CRIT-02).
+	// Network & Anonymous logons are explicitly excluded (plus PIPE_REJECT_REMOTE_CLIENTS).
+	PipeDACL = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)"
+
 	// Helper -> Service message types.
 	MsgTelemetry   = "telemetry"
 	MsgTimeRequest = "time_request"
@@ -37,7 +42,29 @@ var (
 	ErrLineTooLong     = errors.New("ipc message exceeds maximum line size")
 	ErrPeerUntrusted   = errors.New("named pipe peer process verification failed")
 	ErrUnsupportedPipe = errors.New("windows named pipe is only supported on windows")
+	ErrInvalidPipeName = errors.New("invalid windows named pipe name")
+	ErrPipeTimeout     = errors.New("named pipe i/o timed out")
 )
+
+// ValidatePipeName enforces a strictly local \\.\pipe\<name> path with no traversal sequences (CRIT-02).
+func ValidatePipeName(pipeName string) (string, error) {
+	cleaned := strings.TrimSpace(pipeName)
+	if cleaned == "" {
+		return DefaultPipeName, nil
+	}
+	const prefix = `\\.\pipe\`
+	if !strings.HasPrefix(strings.ToLower(cleaned), prefix) {
+		return "", fmt.Errorf("%w: must start with %s", ErrInvalidPipeName, prefix)
+	}
+	if strings.Contains(cleaned, "..") {
+		return "", fmt.Errorf("%w: path traversal forbidden", ErrInvalidPipeName)
+	}
+	leaf := cleaned[len(prefix):]
+	if leaf == "" || strings.ContainsAny(leaf, `\/`) {
+		return "", fmt.Errorf("%w: invalid pipe leaf name", ErrInvalidPipeName)
+	}
+	return cleaned, nil
+}
 
 // Message is the single-line JSON frame exchanged over the Named Pipe.
 type Message struct {
@@ -63,19 +90,13 @@ type Message struct {
 	RemainingSec   int    `json:"remaining_sec,omitempty"`
 }
 
-// Sanitize strips paths/unsafe characters from ForegroundApp and bounds text lengths (SEC-24).
+// Sanitize strips paths/unsafe characters from ForegroundApp and bounds text lengths (SEC-24, LOW-04).
 func (m *Message) Sanitize() {
 	m.Type = strings.TrimSpace(m.Type)
 	m.ForegroundApp = protocol.SanitizeAppName(m.ForegroundApp)
-	if len(m.Title) > 128 {
-		m.Title = m.Title[:128]
-	}
-	if len(m.Text) > 512 {
-		m.Text = m.Text[:512]
-	}
-	if len(m.Reason) > 256 {
-		m.Reason = m.Reason[:256]
-	}
+	m.Title = protocol.TruncateUTF8(m.Title, 128)
+	m.Text = protocol.TruncateUTF8(m.Text, 512)
+	m.Reason = protocol.TruncateUTF8(m.Reason, 256)
 	if m.IdleSec < 0 {
 		m.IdleSec = 0
 	}

@@ -42,6 +42,7 @@ var (
 	procGetTickCount64               = modKernel32.NewProc("GetTickCount64")
 	procWTSGetActiveConsoleSessionId = modKernel32.NewProc("WTSGetActiveConsoleSessionId")
 	procQueryFullProcessImageNameW   = modKernel32.NewProc("QueryFullProcessImageNameW")
+	procProcessIdToSessionId         = modKernel32.NewProc("ProcessIdToSessionId")
 
 	procGetForegroundWindow      = modUser32.NewProc("GetForegroundWindow")
 	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
@@ -71,7 +72,7 @@ type wtsProcessInfoW struct {
 	SessionID    uint32
 	ProcessID    uint32
 	pProcessName *uint16
-	pUserSid     uintptr
+	pUserSid     *windows.SID
 }
 
 type lastInputInfo struct {
@@ -149,10 +150,27 @@ func EnumerateProcesses() ([]ProcessInfo, error) {
 	return out, nil
 }
 
-// TerminatePID opens the process with PROCESS_TERMINATE and ends it cleanly.
-func TerminatePID(pid uint32) error {
+// ProcessSessionID returns the Windows Terminal Services session ID for pid.
+func ProcessSessionID(pid uint32) (uint32, error) {
 	if pid == 0 {
-		return errors.New("cannot terminate PID 0")
+		return 0, errors.New("invalid pid 0")
+	}
+	var sid uint32
+	r1, _, callErr := procProcessIdToSessionId.Call(
+		uintptr(pid),
+		uintptr(unsafe.Pointer(&sid)),
+	)
+	if r1 == 0 {
+		return 0, fmt.Errorf("ProcessIdToSessionId(pid=%d): %w", pid, callErr)
+	}
+	return sid, nil
+}
+
+// TerminatePID opens the process with PROCESS_TERMINATE and ends it cleanly.
+// Refuses to terminate System Idle Process (PID 0) or System kernel process (PID 4).
+func TerminatePID(pid uint32) error {
+	if pid == 0 || pid == 4 {
+		return fmt.Errorf("cannot terminate protected system PID %d", pid)
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
 	if err != nil {
@@ -163,6 +181,124 @@ func TerminatePID(pid uint32) error {
 		return fmt.Errorf("TerminateProcess(pid=%d): %w", pid, err)
 	}
 	return nil
+}
+
+// TerminateVerifiedPID safely terminates pid ONLY after opening it with
+// PROCESS_TERMINATE|PROCESS_QUERY_LIMITED_INFORMATION and verifying on the live handle
+// that its image basename matches expectedExe and its session matches sessionID > 0 (MED-01).
+// Prevents PID-reuse TOCTOU races and guarantees Session 0 services are never killed.
+func TerminateVerifiedPID(pid uint32, expectedExe string, sessionID uint32) error {
+	if pid == 0 || pid == 4 {
+		return fmt.Errorf("cannot terminate protected system PID %d", pid)
+	}
+	if sessionID == 0 {
+		return fmt.Errorf("refusing to terminate process pid=%d in Session 0", pid)
+	}
+	want := protocol.SanitizeAppName(expectedExe)
+	if want == "" {
+		return errors.New("expectedExe is empty")
+	}
+
+	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return fmt.Errorf("OpenProcess(pid=%d): %w", pid, err)
+	}
+	defer windows.CloseHandle(h)
+
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	r1, _, callErr := procQueryFullProcessImageNameW.Call(
+		uintptr(h),
+		0,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&size)),
+	)
+	if r1 == 0 {
+		return fmt.Errorf("QueryFullProcessImageNameW(pid=%d): %w", pid, callErr)
+	}
+	actual := protocol.SanitizeAppName(windows.UTF16ToString(buf[:size]))
+	if actual != want {
+		return fmt.Errorf("pid %d image mismatch (recycled PID): got %q want %q", pid, actual, want)
+	}
+
+	actualSID, err := ProcessSessionID(pid)
+	if err != nil {
+		return err
+	}
+	if actualSID == 0 || actualSID != sessionID {
+		return fmt.Errorf("pid %d session mismatch: got %d want %d", pid, actualSID, sessionID)
+	}
+
+	if err := windows.TerminateProcess(h, 1); err != nil {
+		return fmt.Errorf("TerminateProcess(pid=%d): %w", pid, err)
+	}
+	return nil
+}
+
+// IsProcessSystem reports whether pid is running under NT AUTHORITY\SYSTEM (S-1-5-18).
+func IsProcessSystem(pid uint32) (bool, error) {
+	if pid == 0 {
+		return false, errors.New("invalid pid 0")
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(h)
+
+	var tok windows.Token
+	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY, &tok); err != nil {
+		return false, err
+	}
+	defer tok.Close()
+
+	tu, err := tok.GetTokenUser()
+	if err != nil {
+		return false, err
+	}
+	return tu.User.Sid != nil && tu.User.Sid.IsWellKnown(windows.WinLocalSystemSid), nil
+}
+
+// VerifySystemProcessByWTS verifies via WTSEnumerateProcessesW that pid is running in Session 0
+// under NT AUTHORITY\SYSTEM (S-1-5-18) with executable basename matching expectedBaseName.
+// Used by non-elevated --ui-helper when OpenProcess on the Session 0 SYSTEM service returns Access Denied.
+func VerifySystemProcessByWTS(pid uint32, expectedBaseName string) bool {
+	if pid == 0 {
+		return false
+	}
+	want := protocol.SanitizeAppName(expectedBaseName)
+	if want == "" {
+		return false
+	}
+	var pInfo *wtsProcessInfoW
+	var count uint32
+	r1, _, _ := procWTSEnumerateProcessesW.Call(
+		uintptr(wtsCurrentServerHandle),
+		0,
+		1,
+		uintptr(unsafe.Pointer(&pInfo)),
+		uintptr(unsafe.Pointer(&count)),
+	)
+	if r1 == 0 || pInfo == nil || count == 0 {
+		return false
+	}
+	defer procWTSFreeMemory.Call(uintptr(unsafe.Pointer(pInfo)))
+
+	entries := unsafe.Slice(pInfo, int(count))
+	for _, e := range entries {
+		if e.ProcessID != pid {
+			continue
+		}
+		if e.SessionID != 0 || e.pProcessName == nil || e.pUserSid == nil {
+			return false
+		}
+		name := protocol.SanitizeAppName(windows.UTF16PtrToString(e.pProcessName))
+		if name != want {
+			return false
+		}
+		return e.pUserSid.IsWellKnown(windows.WinLocalSystemSid)
+	}
+	return false
 }
 
 // QueryProcessImageName returns ONLY the sanitized executable filename (.exe) for pid (SEC-24).
@@ -245,6 +381,10 @@ func IdleSeconds() (int, error) {
 	}
 	tickNow, _, _ := procGetTickCount.Call()
 	elapsedMs := uint32(tickNow) - lii.dwTime
+	// Guard against 32-bit tick underflow / timer skew between cores (LOW-03).
+	if elapsedMs > 0x80000000 {
+		return 0, nil
+	}
 	return int(elapsedMs / 1000), nil
 }
 
@@ -308,12 +448,8 @@ func ShowSessionNotification(sessionID uint32, title, message string) error {
 	if m == "" {
 		return nil
 	}
-	if len(t) > 128 {
-		t = t[:128]
-	}
-	if len(m) > 512 {
-		m = m[:512]
-	}
+	t = protocol.TruncateUTF8(t, 128)
+	m = protocol.TruncateUTF8(m, 512)
 
 	titleUTF16, err := windows.UTF16FromString(t)
 	if err != nil {

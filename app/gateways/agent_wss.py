@@ -60,7 +60,7 @@ FORBIDDEN_PRIVACY_FIELDS = frozenset(
 )
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_UNSAFE_APP_CHARS = frozenset(";|&$`'\"<>")
+_APP_NAME_ALLOW_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 router = APIRouter(tags=["agent_wss"])
 
@@ -100,9 +100,9 @@ def _sanitize_text(raw: Any, max_len: int) -> str:
 
 def _sanitize_app_name(raw: Any) -> str:
     cleaned = _CTRL_RE.sub("", redact_secrets(str(raw or ""))).strip()
-    if not cleaned or any(ch in _UNSAFE_APP_CHARS for ch in cleaned):
+    if not cleaned or not _APP_NAME_ALLOW_RE.fullmatch(cleaned):
         return ""
-    return cleaned[:80]
+    return cleaned
 
 
 def _parse_strict_int(raw: Any, default: int | None = None) -> int | None:
@@ -157,6 +157,14 @@ def _get_agent_pair_limiter(request: Request) -> AuthRateLimiter:
     if not isinstance(limiter, AuthRateLimiter):
         limiter = AuthRateLimiter(max_failures=5, window_seconds=900, lockout_seconds=1800)
         request.app.state.agent_pair_limiter = limiter
+    return limiter
+
+
+def _get_agent_ws_limiter(ws: WebSocket) -> AuthRateLimiter:
+    limiter = getattr(ws.app.state, "agent_ws_limiter", None)
+    if not isinstance(limiter, AuthRateLimiter):
+        limiter = AuthRateLimiter(max_failures=10, window_seconds=900, lockout_seconds=900)
+        ws.app.state.agent_ws_limiter = limiter
     return limiter
 
 
@@ -269,12 +277,26 @@ class AgentWssHub:
                 "connected_at": utc_now_iso(),
                 "send_lock": asyncio.Lock(),
                 "clean_shutdown": False,
+                "boot_id": "",
             }
         if old_ws is not None and old_ws is not ws:
             try:
                 await old_ws.close(code=4001, reason="replaced_by_new_connection")
             except Exception:
                 pass
+
+    async def set_boot_id(self, endpoint_id: str, boot_id: str) -> None:
+        if not boot_id:
+            return
+        async with self._lock:
+            meta = self._meta.get(endpoint_id)
+            if meta is not None:
+                meta["boot_id"] = boot_id[:64]
+
+    async def get_boot_id(self, endpoint_id: str) -> str:
+        async with self._lock:
+            meta = self._meta.get(endpoint_id)
+            return str(meta.get("boot_id") or "") if meta else ""
 
     async def unregister_connection(self, endpoint_id: str, ws: WebSocket) -> dict[str, Any] | None:
         async with self._lock:
@@ -423,17 +445,28 @@ class AgentWssHub:
             }
 
         expires_at = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=ttl)).isoformat(timespec="seconds")
+        async with self._lock:
+            meta = self._meta.get(endpoint_id)
+            token_hash = str(meta.get("token_hash") or "") if meta else ""
+        cmd_body: dict[str, Any] = {
+            "cmd_id": cmd_id,
+            "action": clean_action,
+            "params": clean_params,
+            "policy_version": max(1, int(policy_version)),
+            "ttl_seconds": ttl,
+            "expires_at": expires_at,
+        }
+        canonical_cmd = json.dumps(
+            cmd_body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        cmd_hmac = hmac.new(token_hash.encode("utf-8"), canonical_cmd, hashlib.sha256).hexdigest() if token_hash else ""
         delivered = await self._send_envelope(
             endpoint_id,
             "command",
-            {
-                "cmd_id": cmd_id,
-                "action": clean_action,
-                "params": clean_params,
-                "policy_version": max(1, int(policy_version)),
-                "ttl_seconds": ttl,
-                "expires_at": expires_at,
-            },
+            {**cmd_body, "cmd_hmac": cmd_hmac},
             msg_id=cmd_id,
         )
         return {
@@ -529,6 +562,12 @@ async def agent_ws_endpoint(ws: WebSocket) -> None:
         return
 
     client_ip = _get_ws_client_ip(ws, settings)
+    ws_limiter = _get_agent_ws_limiter(ws)
+    ws_rate_key = f"agent_ws:{client_ip}"
+    if ws_limiter.check_locked(ws_rate_key) > 0:
+        audit_log("agent_ws_handshake_rate_limited", ip=client_ip)
+        await ws.close(code=4429, reason="rate_limited")
+        return
 
     # SEC-22: Strictly reject query-string tokens (never allow ?token= on /ws/agent)
     if (
@@ -536,6 +575,7 @@ async def agent_ws_endpoint(ws: WebSocket) -> None:
         or "agent_token" in ws.query_params
         or "api_key" in ws.query_params
     ):
+        ws_limiter.record_failure(ws_rate_key)
         audit_log("agent_ws_query_token_rejected", ip=client_ip)
         await ws.close(code=4401, reason="query_token_forbidden")
         return
@@ -543,15 +583,19 @@ async def agent_ws_endpoint(ws: WebSocket) -> None:
     # SEC-22: Only accept scoped fmp_ag_* tokens via Authorization: Bearer or X-Agent-Token
     raw_token = _extract_agent_bearer_token(ws)
     if not raw_token or not raw_token.startswith("fmp_ag_"):
+        ws_limiter.record_failure(ws_rate_key)
         audit_log("agent_ws_auth_rejected", ip=client_ip, reason="invalid_or_missing_header")
         await ws.close(code=4401, reason="unauthorized")
         return
 
     endpoint, token_hash = svc.store.get_endpoint_by_agent_token(raw_token)
     if endpoint is None or not token_hash:
+        ws_limiter.record_failure(ws_rate_key)
         audit_log("agent_ws_auth_rejected", ip=client_ip, reason="unknown_agent_token")
         await ws.close(code=4401, reason="unauthorized")
         return
+
+    ws_limiter.reset(ws_rate_key)
 
     # Immutable authenticated identity bound to this WebSocket session (anti-IDOR)
     authenticated_endpoint_id = str(endpoint["id"])
@@ -748,6 +792,9 @@ async def _dispatch_agent_message(
     if msg_type == "hello":
         agent_ver = _sanitize_text(payload.get("agent_version") or ep.get("agent_version") or "", 40)
         os_info = _sanitize_text(payload.get("os_info") or ep.get("os_info") or "", 120)
+        boot_id = _sanitize_text(payload.get("boot_id") or "", 64)
+        if boot_id:
+            await hub.set_boot_id(endpoint_id, boot_id)
         client_pol_ver = _parse_strict_int(payload.get("policy_version"), 0) or 0
         now_utc = dt.datetime.now(dt.timezone.utc)
         now_iso = now_utc.isoformat(timespec="seconds")
@@ -822,7 +869,7 @@ async def _dispatch_agent_message(
                 await svc.telegram.send_alert(
                     f"clock_skew:{endpoint_id}",
                     f"🚨 CẢNH BÁO CHỐNG PHÁ: Đồng hồ trên thiết bị '{ep['name']}' bị lệch {skew_sec} giây so với máy chủ (nghi vấn chỉnh lùi giờ)!",
-                    bypass_cooldown=True,
+                    bypass_cooldown=False,
                 )
 
         # SEC-24: store sanitized app name ONLY (<= 80 chars), never window titles
@@ -877,13 +924,13 @@ async def _dispatch_agent_message(
 
         if (
             seq is None
-            or seq < 0
+            or seq < 1
             or window_sec is None
             or window_sec < 0
             or active_delta is None
             or study_delta is None
         ):
-            await _send_ws_error(hub, endpoint_id, "invalid_usage_delta", "Tham số usage_delta không hợp lệ.", reply_to=msg_id)
+            await _send_ws_error(hub, endpoint_id, "invalid_usage_delta", "Tham số usage_delta không hợp lệ (seq phải >= 1).", reply_to=msg_id)
             return
 
         max_allowed = min(3600, max(window_sec + 5, 120))
@@ -906,21 +953,33 @@ async def _dispatch_agent_message(
                 if app_name and secs is not None and 0 < secs <= 3600:
                     clean_apps[app_name] = min(3600, clean_apps.get(app_name, 0) + secs)
 
+        boot_id = _sanitize_text(payload.get("boot_id") or "", 64)
+        if boot_id:
+            await hub.set_boot_id(endpoint_id, boot_id)
+        else:
+            boot_id = await hub.get_boot_id(endpoint_id)
+
         from app.parental.policy_engine import local_date_str
 
         now_utc = dt.datetime.now(dt.timezone.utc)
         prev_ev = svc.evaluate_child(child_id, now_utc=now_utc)
         d_local = local_date_str(now_utc=now_utc, tz_name=svc.settings.tz)
-        rec = svc.store.record_usage_delta(
-            child_id=child_id,
-            endpoint_id=endpoint_id,
-            date_local=d_local,
-            active_delta_sec=active_delta,
-            study_delta_sec=study_delta,
-            app_deltas=clean_apps,
-            source_kind="agent",
-            seq=seq,
-        )
+        try:
+            rec = svc.store.record_usage_delta(
+                child_id=child_id,
+                endpoint_id=endpoint_id,
+                date_local=d_local,
+                active_delta_sec=active_delta,
+                study_delta_sec=study_delta,
+                app_deltas=clean_apps,
+                source_kind="agent",
+                seq=seq,
+                boot_id=boot_id,
+                now_utc=now_utc,
+            )
+        except ValueError as exc:
+            await _send_ws_error(hub, endpoint_id, "usage_delta_rejected", str(exc), reply_to=msg_id)
+            return
         svc.store.update_endpoint(endpoint_id, last_seen_at=now_utc.isoformat(timespec="seconds"))
         new_ev = svc.evaluate_child(child_id, now_utc=now_utc)
 
@@ -1008,9 +1067,9 @@ async def _dispatch_agent_message(
             )
             audit_log("agent_tamper_alert", endpoint_id=endpoint_id, child_id=child_id, subkind=subkind)
             await svc.telegram.send_alert(
-                f"tamper:{endpoint_id}:{subkind}",
+                f"tamper:{endpoint_id}",
                 f"🚨 CẢNH BÁO CHỐNG PHÁ trên '{ep['name']}' ({subkind}): {detail}",
-                bypass_cooldown=True,
+                bypass_cooldown=False,
             )
             await hub._send_envelope(endpoint_id, "event_ack", {"ok": True, "kind": "tamper_alert"}, msg_id=msg_id or None)
             return

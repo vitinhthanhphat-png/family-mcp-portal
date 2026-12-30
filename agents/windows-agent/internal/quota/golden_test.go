@@ -135,3 +135,70 @@ func TestEvaluate_ManualOverridesAndExpiry(t *testing.T) {
 		t.Fatalf("expected unlimited policy to remain free (-1), got mode=%q rem=%d", resUnlimited.EffectiveMode, resUnlimited.RemainingSeconds)
 	}
 }
+
+func TestEvaluate_ManualStudyPrecedence_CRIT01(t *testing.T) {
+	bedtime := []Schedule{
+		{
+			Label:     "Giờ ngủ",
+			Kind:      "bedtime",
+			DaysMask:  "1,2,3,4,5,6,7",
+			StartHHMM: "21:30",
+			EndHHMM:   "06:30",
+			Action:    "block_all",
+			Enabled:   BoolPtr(true),
+		},
+	}
+
+	// 1. manual_mode="study" MUST NOT bypass active bedtime schedule (sleep wins).
+	nowBedtime := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC) // 22:00 VN
+	resBedtime := Evaluate(EvaluationInput{
+		Child: ChildState{
+			ID:              "chd_1",
+			ManualMode:      "study",
+			ManualModeUntil: "2026-12-28T16:00:00Z",
+		},
+		Policy:      &Policy{DailyLimitMinutes: IntPtr(60), SchoolDaysMask: "1,2,3,4,5"},
+		Schedules:   bedtime,
+		UsedSeconds: 300,
+		NowUTC:      nowBedtime,
+		Timezone:    DefaultTimezone,
+	})
+	if resBedtime.EffectiveMode != "sleep" || resBedtime.NetworkAction != "block_all" {
+		t.Fatalf("CRIT-01: bedtime must beat manual_mode=study, got %+v", resBedtime)
+	}
+
+	// 2. manual_mode="study" MUST NOT bypass exhausted daily quota (quota_exceeded wins).
+	nowDaytime := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) // 17:00 VN (school day)
+	resQuota := Evaluate(EvaluationInput{
+		Child: ChildState{
+			ID:              "chd_1",
+			ManualMode:      "study",
+			ManualModeUntil: "2026-12-28T12:00:00Z",
+		},
+		Policy:      &Policy{DailyLimitMinutes: IntPtr(60), SchoolDaysMask: "1,2,3,4,5"},
+		Schedules:   bedtime,
+		UsedSeconds: 3600,
+		NowUTC:      nowDaytime,
+		Timezone:    DefaultTimezone,
+	})
+	if resQuota.EffectiveMode != "quota_exceeded" || resQuota.NetworkAction != "block_entertainment" {
+		t.Fatalf("CRIT-01: quota_exceeded must beat manual_mode=study, got %+v", resQuota)
+	}
+
+	// 3. manual_mode="study" applies when outside bedtime and within daily quota.
+	resStudy := Evaluate(EvaluationInput{
+		Child: ChildState{
+			ID:              "chd_1",
+			ManualMode:      "study",
+			ManualModeUntil: "2026-12-28T12:00:00Z",
+		},
+		Policy:      &Policy{DailyLimitMinutes: IntPtr(60), SchoolDaysMask: "1,2,3,4,5"},
+		Schedules:   bedtime,
+		UsedSeconds: 600,
+		NowUTC:      nowDaytime,
+		Timezone:    DefaultTimezone,
+	})
+	if resStudy.EffectiveMode != "study" || resStudy.NetworkAction != "block_entertainment" {
+		t.Fatalf("expected manual_mode=study during free time, got %+v", resStudy)
+	}
+}

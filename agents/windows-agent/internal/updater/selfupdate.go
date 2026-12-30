@@ -2,8 +2,9 @@
 // Copyright (c) 2026 TechshareVN
 
 // Package updater implements safe self-update verification (constant-time SHA-256,
+// strict install-directory & anti-reparse confinement, strict semver anti-downgrade,
 // candidate --selftest execution, and Windows MoveFileEx rename-while-running swap
-// with automatic rollback). Never accepts arbitrary shell commands.
+// with NTFS ACL reset and automatic rollback). Never accepts arbitrary shell commands.
 package updater
 
 import (
@@ -18,18 +19,35 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
+const (
+	// InstalledBinaryDACL resets NTFS ACLs on fmp-agent.exe after MoveFileExW so
+	// an insecure staging DACL is never preserved (HIGH-06).
+	InstalledBinaryDACL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)"
+)
+
 var (
-	ErrChecksumMismatch = errors.New("sha256 checksum mismatch")
-	ErrChecksumNotFound = errors.New("target filename not found in SHA256SUMS")
-	ErrSelfTestFailed   = errors.New("candidate binary --selftest failed")
+	ErrChecksumMismatch    = errors.New("sha256 checksum mismatch")
+	ErrChecksumNotFound    = errors.New("target filename not found in SHA256SUMS")
+	ErrSelfTestFailed      = errors.New("candidate binary --selftest failed")
+	ErrUnsafeCandidatePath = errors.New("candidate binary must reside directly inside install directory without symlinks/reparse points")
+	ErrVersionDowngrade    = errors.New("candidate version must be strictly newer than current version")
 )
 
 // SelfTestFunc executes a verified candidate binary with fixed literal "--selftest".
 type SelfTestFunc func(ctx context.Context, candidatePath string) error
+
+// UpdateOptions configures StageAndReplaceWithOptions (HIGH-06).
+type UpdateOptions struct {
+	CurrentVersion   string
+	CandidateVersion string
+	SelfTestFn       SelfTestFunc
+}
 
 // VerifySHA256 hashes filePath and compares against expectedHex in constant time.
 func VerifySHA256(filePath, expectedHex string) error {
@@ -100,34 +118,235 @@ func DefaultSelfTest(ctx context.Context, candidatePath string) error {
 	return nil
 }
 
-// StageAndReplace performs atomic self-update with rename-while-running (MoveFileEx on Windows):
-//  1. Verifies candidatePath against expectedSHA256 in constant time.
-//  2. Executes candidatePath --selftest (or injected selfTestFn).
-//  3. Moves running currentExe -> currentExe + ".old".
-//  4. Moves candidatePath -> currentExe; rolls back ".old" -> currentExe on failure.
+// StageAndReplace performs atomic self-update with default UpdateOptions.
 func StageAndReplace(ctx context.Context, currentExe, candidatePath, expectedSHA256 string, selfTestFn SelfTestFunc) error {
-	if err := VerifySHA256(candidatePath, expectedSHA256); err != nil {
+	return StageAndReplaceWithOptions(ctx, currentExe, candidatePath, expectedSHA256, UpdateOptions{
+		SelfTestFn: selfTestFn,
+	})
+}
+
+// StageAndReplaceWithOptions performs atomic self-update with rename-while-running (MoveFileEx on Windows):
+//  1. Enforces strict semver anti-downgrade when CurrentVersion / CandidateVersion are supplied.
+//  2. Enforces candidatePath resides strictly inside filepath.Dir(currentExe) with ZERO symlinks/reparse points.
+//  3. Verifies candidatePath against expectedSHA256 in constant time.
+//  4. Executes candidatePath --selftest (or injected SelfTestFn).
+//  5. Moves running currentExe -> currentExe + ".old".
+//  6. Moves candidatePath -> currentExe (resetting Windows NTFS ACL); rolls back ".old" -> currentExe on failure.
+func StageAndReplaceWithOptions(ctx context.Context, currentExe, candidatePath, expectedSHA256 string, opts UpdateOptions) error {
+	if strings.TrimSpace(opts.CurrentVersion) != "" || strings.TrimSpace(opts.CandidateVersion) != "" {
+		cmp, err := CompareSemver(opts.CandidateVersion, opts.CurrentVersion)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrVersionDowngrade, err)
+		}
+		if cmp <= 0 {
+			return fmt.Errorf("%w: candidate=%q current=%q", ErrVersionDowngrade, opts.CandidateVersion, opts.CurrentVersion)
+		}
+	}
+
+	curAbs, candAbs, err := validateCandidatePath(currentExe, candidatePath)
+	if err != nil {
 		return err
 	}
+
+	if err := VerifySHA256(candAbs, expectedSHA256); err != nil {
+		return err
+	}
+	selfTestFn := opts.SelfTestFn
 	if selfTestFn == nil {
 		selfTestFn = DefaultSelfTest
 	}
-	if err := selfTestFn(ctx, candidatePath); err != nil {
+	if err := selfTestFn(ctx, candAbs); err != nil {
 		return err
 	}
 
-	backupPath := currentExe + ".old"
+	backupPath := curAbs + ".old"
 	_ = os.Remove(backupPath)
 
-	if err := MoveReplace(currentExe, backupPath); err != nil {
+	if err := MoveReplace(curAbs, backupPath); err != nil {
 		return fmt.Errorf("backup running binary: %w", err)
 	}
-	if err := MoveReplace(candidatePath, currentExe); err != nil {
+	if err := MoveReplace(candAbs, curAbs); err != nil {
 		// Rollback to previous binary immediately.
-		_ = MoveReplace(backupPath, currentExe)
+		_ = MoveReplace(backupPath, curAbs)
 		return fmt.Errorf("install candidate binary (rolled back): %w", err)
 	}
+	if err := ResetInstalledBinaryACL(curAbs); err != nil {
+		return fmt.Errorf("reset installed binary acl: %w", err)
+	}
 	return nil
+}
+
+func validateCandidatePath(currentExe, candidatePath string) (string, string, error) {
+	if strings.TrimSpace(currentExe) == "" || strings.TrimSpace(candidatePath) == "" {
+		return "", "", ErrUnsafeCandidatePath
+	}
+	curAbs, err := filepath.Abs(filepath.Clean(currentExe))
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %v", ErrUnsafeCandidatePath, err)
+	}
+	candAbs, err := filepath.Abs(filepath.Clean(candidatePath))
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %v", ErrUnsafeCandidatePath, err)
+	}
+	if samePath(curAbs, candAbs) {
+		return "", "", fmt.Errorf("%w: candidate equals current executable", ErrUnsafeCandidatePath)
+	}
+
+	curDir := filepath.Dir(curAbs)
+	candDir := filepath.Dir(candAbs)
+	if !isPathStrictlyInside(curDir, candAbs) {
+		return "", "", fmt.Errorf("%w: candidate %q outside install dir %q", ErrUnsafeCandidatePath, candAbs, curDir)
+	}
+
+	// Reject symlinks and NTFS reparse points/junctions on install dir, candidate dir, and candidate file.
+	if isSymlinkOrReparse(curDir) || isSymlinkOrReparse(candDir) || isSymlinkOrReparse(candAbs) {
+		return "", "", fmt.Errorf("%w: symlink or reparse point rejected", ErrUnsafeCandidatePath)
+	}
+	fi, err := os.Lstat(candAbs)
+	if err != nil {
+		return "", "", fmt.Errorf("stat candidate binary: %w", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", "", fmt.Errorf("%w: candidate is not a regular file", ErrUnsafeCandidatePath)
+	}
+
+	// Verify resolved real directories match (catches intermediate symlinks/junctions).
+	realCurDir, err1 := filepath.EvalSymlinks(curDir)
+	realCandDir, err2 := filepath.EvalSymlinks(candDir)
+	if err1 == nil && err2 == nil {
+		if !samePath(realCurDir, realCandDir) && !isPathStrictlyInside(realCurDir, filepath.Join(realCandDir, filepath.Base(candAbs))) {
+			return "", "", fmt.Errorf("%w: resolved candidate dir escapes install dir", ErrUnsafeCandidatePath)
+		}
+	}
+	return curAbs, candAbs, nil
+}
+
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func isPathStrictlyInside(baseDir, targetPath string) bool {
+	base := filepath.Clean(baseDir)
+	target := filepath.Clean(targetPath)
+	if runtime.GOOS == "windows" {
+		base = strings.ToLower(base)
+		target = strings.ToLower(target)
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+type parsedSemver struct {
+	major int
+	minor int
+	patch int
+	pre   []string
+}
+
+func parseSemver(raw string) (parsedSemver, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "v")
+	if s == "" {
+		return parsedSemver{}, errors.New("empty version")
+	}
+	// Strip build metadata (+...)
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	var prePart string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		prePart = s[idx+1:]
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return parsedSemver{}, fmt.Errorf("invalid semver %q", raw)
+	}
+	maj, err1 := strconv.Atoi(parts[0])
+	min, err2 := strconv.Atoi(parts[1])
+	pat, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || min < 0 || pat < 0 {
+		return parsedSemver{}, fmt.Errorf("invalid semver numbers in %q", raw)
+	}
+	var pre []string
+	if prePart != "" {
+		pre = strings.Split(prePart, ".")
+	}
+	return parsedSemver{major: maj, minor: min, patch: pat, pre: pre}, nil
+}
+
+// CompareSemver compares two SemVer 2.0.0 strings, returning -1 if a < b, 0 if a == b, +1 if a > b.
+func CompareSemver(a, b string) (int, error) {
+	pa, err := parseSemver(a)
+	if err != nil {
+		return 0, err
+	}
+	pb, err := parseSemver(b)
+	if err != nil {
+		return 0, err
+	}
+	if pa.major != pb.major {
+		return cmpInt(pa.major, pb.major), nil
+	}
+	if pa.minor != pb.minor {
+		return cmpInt(pa.minor, pb.minor), nil
+	}
+	if pa.patch != pb.patch {
+		return cmpInt(pa.patch, pb.patch), nil
+	}
+	if len(pa.pre) == 0 && len(pb.pre) == 0 {
+		return 0, nil
+	}
+	if len(pa.pre) == 0 {
+		return 1, nil
+	}
+	if len(pb.pre) == 0 {
+		return -1, nil
+	}
+	n := len(pa.pre)
+	if len(pb.pre) < n {
+		n = len(pb.pre)
+	}
+	for i := 0; i < n; i++ {
+		if pa.pre[i] == pb.pre[i] {
+			continue
+		}
+		na, erra := strconv.Atoi(pa.pre[i])
+		nb, errb := strconv.Atoi(pb.pre[i])
+		switch {
+		case erra == nil && errb == nil:
+			return cmpInt(na, nb), nil
+		case erra == nil:
+			return -1, nil
+		case errb == nil:
+			return 1, nil
+		default:
+			if pa.pre[i] < pb.pre[i] {
+				return -1, nil
+			}
+			return 1, nil
+		}
+	}
+	return cmpInt(len(pa.pre), len(pb.pre)), nil
+}
+
+func cmpInt(a, b int) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
 }
 
 // CleanupOldBinary removes any leftover .old executable after a successful restart.
