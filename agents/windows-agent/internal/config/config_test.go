@@ -162,3 +162,22 @@ func TestValidateGitHubRepoAndAutoUpdateBounds(t *testing.T) {
 		t.Fatalf("expected interval default %d, got %d", DefaultAutoUpdateHours, cfg.AutoUpdateIntervalHours)
 	}
 }
+
+func TestResolveDataDirSecure_IgnoresEnvWhenElevated(t *testing.T) {
+	poisonDir := t.TempDir()
+	explicitDir := t.TempDir()
+	t.Setenv(EnvDataDir, poisonDir)
+
+	// Unprivileged caller still honors FMP_AGENT_DATA_DIR for tests/dev.
+	if got := ResolveDataDirSecure("", false); got != poisonDir {
+		t.Fatalf("expected unprivileged ResolveDataDirSecure to return env %q, got %q", poisonDir, got)
+	}
+	// Elevated/SYSTEM caller MUST ignore FMP_AGENT_DATA_DIR completely.
+	if got := ResolveDataDirSecure("", true); got == poisonDir {
+		t.Fatalf("SECURITY VIOLATION: elevated ResolveDataDirSecure honored FMP_AGENT_DATA_DIR=%q", poisonDir)
+	}
+	// Explicit --data-dir override still wins.
+	if got := ResolveDataDirSecure(explicitDir, true); got != explicitDir {
+		t.Fatalf("expected explicit override %q, got %q", explicitDir, got)
+	}
+}

@@ -104,6 +104,22 @@ func ParseSHA256SUMS(manifestContent, targetFilename string) (string, error) {
 	return "", fmt.Errorf("%w: %s", ErrChecksumNotFound, wantBase)
 }
 
+// minimalSelfTestEnv returns the minimal OS environment required to run a verified
+// candidate binary with --selftest. On Windows it preserves only SYSTEMROOT and WINDIR
+// (never PATH, FMP_AGENT_DATA_DIR, TEMP, or user-controlled variables).
+func minimalSelfTestEnv() []string {
+	if runtime.GOOS != "windows" {
+		return []string{}
+	}
+	env := make([]string, 0, 2)
+	for _, key := range []string{"SYSTEMROOT", "WINDIR"} {
+		if val := os.Getenv(key); val != "" {
+			env = append(env, key+"="+val)
+		}
+	}
+	return env
+}
+
 // DefaultSelfTest runs the SHA-256-verified candidate binary directly (no shell)
 // with the fixed literal argument "--selftest" and a bounded 10-second timeout.
 func DefaultSelfTest(ctx context.Context, candidatePath string) error {
@@ -111,7 +127,7 @@ func DefaultSelfTest(ctx context.Context, candidatePath string) error {
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, candidatePath, "--selftest")
-	cmd.Env = []string{} // Minimal clean environment
+	cmd.Env = minimalSelfTestEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %v (%s)", ErrSelfTestFailed, err, strings.TrimSpace(string(out)))
@@ -149,6 +165,11 @@ func StageAndReplaceWithOptions(ctx context.Context, currentExe, candidatePath, 
 		return err
 	}
 
+	// Lock NTFS ACL on the staging binary BEFORE hashing or executing --selftest to eliminate TOCTOU.
+	if err := ResetInstalledBinaryACL(candAbs); err != nil {
+		return fmt.Errorf("harden staging binary acl: %w", err)
+	}
+
 	if err := VerifySHA256(candAbs, expectedSHA256); err != nil {
 		return err
 	}
@@ -161,6 +182,9 @@ func StageAndReplaceWithOptions(ctx context.Context, currentExe, candidatePath, 
 	}
 
 	backupPath := curAbs + ".old"
+	if isSymlinkOrReparse(backupPath) {
+		return fmt.Errorf("%w: backup path is symlink/reparse point", ErrUnsafeCandidatePath)
+	}
 	_ = os.Remove(backupPath)
 
 	if err := MoveReplace(curAbs, backupPath); err != nil {
@@ -360,6 +384,9 @@ func Rollback(ctx context.Context, currentExe string, selfTestFn SelfTestFunc) e
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnsafeCandidatePath, err)
 	}
+	if isSymlinkOrReparse(curAbs) || isSymlinkOrReparse(filepath.Dir(curAbs)) {
+		return fmt.Errorf("%w: symlink or reparse point rejected", ErrUnsafeCandidatePath)
+	}
 	backupPath := curAbs + ".old"
 	if _, err := os.Lstat(backupPath); os.IsNotExist(err) {
 		return ErrNoBackupAvailable
@@ -367,6 +394,10 @@ func Rollback(ctx context.Context, currentExe string, selfTestFn SelfTestFunc) e
 	curAbs, backupAbs, err := validateCandidatePath(curAbs, backupPath)
 	if err != nil {
 		return err
+	}
+	// Lock NTFS ACL on the backup binary BEFORE executing --selftest.
+	if err := ResetInstalledBinaryACL(backupAbs); err != nil {
+		return fmt.Errorf("harden rollback binary acl: %w", err)
 	}
 	if selfTestFn == nil {
 		selfTestFn = DefaultSelfTest
@@ -376,6 +407,9 @@ func Rollback(ctx context.Context, currentExe string, selfTestFn SelfTestFunc) e
 	}
 
 	failedPath := curAbs + ".failed"
+	if isSymlinkOrReparse(failedPath) {
+		return fmt.Errorf("%w: failed binary path is symlink/reparse point", ErrUnsafeCandidatePath)
+	}
 	_ = os.Remove(failedPath)
 	if err := MoveReplace(curAbs, failedPath); err != nil {
 		return fmt.Errorf("move current binary aside for rollback: %w", err)

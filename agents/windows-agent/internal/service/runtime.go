@@ -39,6 +39,7 @@ const (
 	notifierQueueCap           = 16
 	timeRequestRateLimitWindow = 60 * time.Second
 	initialAutoUpdateDelay     = 3 * time.Minute
+	defaultManualUpdateCooldown = 60 * time.Second
 )
 
 // ErrRestartForUpdate signals Windows SCM to restart the service so a newly swapped binary activates.
@@ -183,11 +184,13 @@ type Runtime struct {
 	lastAdminAlertUTC int64
 	evalTriggerCh     chan struct{}
 
-	updaterCli       *updater.Client
-	updateFn         func(ctx context.Context, currentExe, currentVersion string) (updater.UpdateOutcome, error)
-	exePathOverride  string
-	updateMu         sync.Mutex
-	updateTriggerCh  chan struct{}
+	updaterCli        *updater.Client
+	updateFn          func(ctx context.Context, currentExe, currentVersion string) (updater.UpdateOutcome, error)
+	exePathOverride   string
+	updateMu          sync.Mutex
+	updateCooldown    time.Duration
+	lastUpdateAttempt time.Time
+	updateTriggerCh   chan struct{}
 	restartForUpdate atomic.Bool
 	runCancelMu      sync.Mutex
 	runCancel        context.CancelFunc
@@ -208,10 +211,8 @@ func NewRuntime(dataDir, version string) (*Runtime, error) {
 	notif := newPipeNotifier(enforcer.OSNotifier{ProcMgr: enforcer.OSProcessManager{}})
 	bootID := protocol.NewBootID()
 
-	updCli, updErr := updater.NewClient(cfg.GitHubRepo)
-	if updErr != nil {
-		updCli, _ = updater.NewClient(updater.DefaultGitHubRepo)
-	}
+	// Pin the SYSTEM service updater strictly to the compiled-in official repo (never cfg.GitHubRepo).
+	updCli, _ := updater.NewClient(updater.DefaultGitHubRepo)
 
 	r := &Runtime{
 		dataDir:         dataDir,
@@ -224,6 +225,7 @@ func NewRuntime(dataDir, version string) (*Runtime, error) {
 		bucketApps:      make(map[string]int),
 		evalTriggerCh:   make(chan struct{}, 4),
 		updaterCli:      updCli,
+		updateCooldown:  defaultManualUpdateCooldown,
 		updateTriggerCh: make(chan struct{}, 1),
 	}
 
@@ -422,6 +424,12 @@ func (r *Runtime) performSelfUpdate(ctx context.Context) {
 		return
 	}
 	defer r.updateMu.Unlock()
+
+	if r.updateCooldown > 0 && !r.lastUpdateAttempt.IsZero() && time.Since(r.lastUpdateAttempt) < r.updateCooldown {
+		log.Printf("[updater] skipping update check: cooldown active")
+		return
+	}
+	r.lastUpdateAttempt = time.Now()
 
 	exePath := strings.TrimSpace(r.exePathOverride)
 	if exePath == "" {

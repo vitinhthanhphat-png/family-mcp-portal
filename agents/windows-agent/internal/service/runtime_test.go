@@ -234,3 +234,42 @@ func TestRuntime_TriggerUpdateCheckEmitsEventAndSignalsRestart(t *testing.T) {
 		t.Fatalf("expected update_result event queued, got %+v", events)
 	}
 }
+
+func TestRuntime_UpdateCheckCooldown(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.ServerURL = "http://127.0.0.1:8080"
+	cfg.EndpointID = "ep_cool"
+	cfg.ChildID = "chd_cool"
+	if err := config.Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SaveCredentials(dir, storage.Credentials{AgentToken: "fmp_ag_runtime_cool_tok"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(dir, "0.3.2")
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	defer rt.notif.Close()
+
+	calls := 0
+	rt.exePathOverride = dir + "/fmp-agent.exe"
+	rt.updateCooldown = 60 * time.Second
+	rt.updateFn = func(_ context.Context, _ string, curVer string) (updater.UpdateOutcome, error) {
+		calls++
+		return updater.UpdateOutcome{
+			Updated:        false,
+			CurrentVersion: curVer,
+			TargetVersion:  curVer,
+		}, nil
+	}
+
+	rt.performSelfUpdate(context.Background())
+	rt.performSelfUpdate(context.Background())
+	rt.performSelfUpdate(context.Background())
+	if calls != 1 {
+		t.Fatalf("expected updateFn called exactly once due to cooldown, got %d", calls)
+	}
+}

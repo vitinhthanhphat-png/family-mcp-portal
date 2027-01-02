@@ -21,13 +21,16 @@ import (
 )
 
 const (
-	DefaultGitHubRepo   = "vitinhthanhphat-png/family-mcp-portal"
 	SumsAssetName       = "SHA256SUMS"
 	MaxReleaseMetaBytes = 2 << 20  // 2 MB
 	MaxSumsBytes        = 1 << 20  // 1 MB
 	MaxBinaryBytes      = 32 << 20 // 32 MB
 	MaxRedirects        = 5
 )
+
+// DefaultGitHubRepo is a var (not const) so forks can override strictly at build time via -ldflags,
+// never from untrusted runtime config files.
+var DefaultGitHubRepo = "vitinhthanhphat-png/family-mcp-portal"
 
 var (
 	ErrInvalidRepo         = errors.New("invalid github repository")
@@ -37,11 +40,10 @@ var (
 	ErrResponseTooLarge    = errors.New("download response exceeded byte ceiling")
 
 	AllowedDownloadHosts = map[string]struct{}{
-		"github.com":                    {},
-		"api.github.com":                {},
-		"objects.githubusercontent.com": {},
+		"github.com":                           {},
+		"api.github.com":                       {},
+		"objects.githubusercontent.com":        {},
 		"release-assets.githubusercontent.com": {},
-		"codeload.github.com":           {},
 	}
 
 	repoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -110,10 +112,20 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 			return err
 		}
 	}
+	// Strip sensitive headers when crossing hosts during redirect.
+	if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+		prevHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(via[len(via)-1].URL.Hostname())), ".")
+		nextHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(req.URL.Hostname())), ".")
+		if prevHost != nextHost {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+		}
+	}
 	return nil
 }
 
-// ValidateDownloadURL strictly enforces HTTPS, no embedded credentials, and GitHub host allowlist.
+// ValidateDownloadURL strictly enforces HTTPS (port 443 only), no opaque URLs, no embedded credentials,
+// and strict GitHub host allowlist.
 func ValidateDownloadURL(raw string) (*url.URL, error) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
@@ -123,15 +135,36 @@ func ValidateDownloadURL(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrDisallowedHost, err)
 	}
+	if u.Opaque != "" {
+		return nil, fmt.Errorf("%w: opaque url forbidden", ErrDisallowedHost)
+	}
 	if !strings.EqualFold(u.Scheme, "https") {
 		return nil, fmt.Errorf("%w: https required", ErrDisallowedHost)
 	}
 	if u.User != nil {
 		return nil, fmt.Errorf("%w: embedded credentials forbidden", ErrDisallowedHost)
 	}
+	if p := u.Port(); p != "" && p != "443" {
+		return nil, fmt.Errorf("%w: non-443 port %q", ErrDisallowedHost, p)
+	}
 	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if _, ok := AllowedDownloadHosts[host]; !ok {
 		return nil, fmt.Errorf("%w: host %q", ErrDisallowedHost, host)
+	}
+	return u, nil
+}
+
+func (c *Client) validateReleaseAssetURL(raw string) (*url.URL, error) {
+	u, err := ValidateDownloadURL(raw)
+	if err != nil {
+		return nil, err
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "github.com" {
+		wantPrefix := "/" + strings.ToLower(c.repo) + "/releases/download/"
+		if !strings.HasPrefix(strings.ToLower(u.Path), wantPrefix) {
+			return nil, fmt.Errorf("%w: github.com asset path outside %s", ErrDisallowedHost, wantPrefix)
+		}
 	}
 	return u, nil
 }
@@ -219,10 +252,10 @@ func (c *Client) CheckLatest(ctx context.Context, currentVersion string) (CheckR
 			return res, fmt.Errorf("%w: need %s and %s in %s", ErrReleaseMissingAsset, assetName, SumsAssetName, latest)
 		}
 		if !c.allowTestHost {
-			if _, err := ValidateDownloadURL(res.AssetURL); err != nil {
+			if _, err := c.validateReleaseAssetURL(res.AssetURL); err != nil {
 				return res, err
 			}
-			if _, err := ValidateDownloadURL(res.SumsURL); err != nil {
+			if _, err := c.validateReleaseAssetURL(res.SumsURL); err != nil {
 				return res, err
 			}
 		}

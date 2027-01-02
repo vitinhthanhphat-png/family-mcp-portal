@@ -38,6 +38,8 @@ var (
 	ErrTLSRequired = errors.New("tls required (https/wss) for public or non-lan hosts")
 	// ErrInvalidGitHubRepo indicates a malformed owner/repo string for OTA updates.
 	ErrInvalidGitHubRepo = errors.New("invalid github repo (expected owner/repo)")
+	// ErrUnsafeConfigPath indicates a symlink or NTFS reparse point on dataDir or config.json.
+	ErrUnsafeConfigPath = errors.New("unsafe config path (symlink or reparse point rejected)")
 
 	githubRepoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 )
@@ -94,11 +96,20 @@ func DefaultConfig() AgentConfig {
 
 // ResolveDataDir determines the agent state directory, honoring FMP_AGENT_DATA_DIR for tests/dev.
 func ResolveDataDir(override string) string {
+	return ResolveDataDirSecure(override, false)
+}
+
+// ResolveDataDirSecure determines the agent state directory. When elevatedOrSystem is true
+// (Administrator or NT AUTHORITY\SYSTEM), FMP_AGENT_DATA_DIR is strictly ignored to prevent
+// local privilege escalation via user-level environment poisoning.
+func ResolveDataDirSecure(override string, elevatedOrSystem bool) string {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
 		return trimmed
 	}
-	if env := strings.TrimSpace(os.Getenv(EnvDataDir)); env != "" {
-		return env
+	if !elevatedOrSystem {
+		if env := strings.TrimSpace(os.Getenv(EnvDataDir)); env != "" {
+			return env
+		}
 	}
 	if runtime.GOOS == "windows" {
 		return DefaultWindowsDataDir
@@ -127,7 +138,11 @@ func StatePath(dataDir string) string {
 // Load reads and validates AgentConfig from dataDir/config.json.
 func Load(dataDir string) (AgentConfig, error) {
 	cfg := DefaultConfig()
-	raw, err := os.ReadFile(ConfigPath(dataDir))
+	cfgPath := ConfigPath(dataDir)
+	if isSymlinkOrReparse(dataDir) || isSymlinkOrReparse(cfgPath) {
+		return cfg, ErrUnsafeConfigPath
+	}
+	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return cfg, err
 	}
@@ -156,6 +171,9 @@ func Save(dataDir string, cfg AgentConfig) error {
 	}
 	if err := ValidateGitHubRepo(cfg.GitHubRepo); err != nil {
 		return err
+	}
+	if isSymlinkOrReparse(dataDir) || isSymlinkOrReparse(ConfigPath(dataDir)) {
+		return ErrUnsafeConfigPath
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)

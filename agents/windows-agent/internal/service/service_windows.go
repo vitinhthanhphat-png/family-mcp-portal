@@ -75,6 +75,7 @@ func (h *windowsServiceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, 
 	// CRIT-03: Lock ProgramData ACLs and re-seal credentials.dpapi strictly to NT AUTHORITY\SYSTEM
 	// user-scope DPAPI on service startup so no local standard user can ever decrypt the agent token.
 	storage.HardenDataDir(h.dataDir)
+	ensureServiceRecoveryFlag()
 	if err := storage.ResealCredentialsToCurrentUser(config.CredentialsPath(h.dataDir)); err != nil && !os.IsNotExist(err) {
 		log.Printf("[storage] reseal credentials to SYSTEM user scope failed: %v", err)
 	}
@@ -349,6 +350,28 @@ func serveUIHelperConn(ctx context.Context, conn *ipc.PipeConn) {
 				return
 			}
 		}
+	}
+}
+
+// ensureServiceRecoveryFlag self-heals SCM failureflag=1 on upgrades from older versions
+// installed before OTA self-update support so non-crash exit(1) restarts the service.
+func ensureServiceRecoveryFlag() {
+	m, err := mgr.Connect()
+	if err != nil {
+		log.Printf("[service] ensureServiceRecoveryFlag connect SCM failed: %v", err)
+		return
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(ServiceName)
+	if err != nil {
+		log.Printf("[service] ensureServiceRecoveryFlag open service failed: %v", err)
+		return
+	}
+	defer s.Close()
+
+	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
+		log.Printf("[service] SetRecoveryActionsOnNonCrashFailures(true) failed: %v", err)
 	}
 }
 

@@ -924,6 +924,55 @@ def test_sec23_agent_check_update_strips_params_and_logs_update_result(tmp_path:
             assert ack["payload"]["kind"] == "update_result"
             assert ack["payload"]["status"] == "updated_restarting"
 
+            # Burst spam within 10s with forged status & empty detail string MUST NOT evict logs or dump raw dict
+            ws.send_json(
+                {
+                    "v": 1,
+                    "id": "ev_upd_2",
+                    "type": "event",
+                    "payload": {
+                        "kind": "update_result",
+                        "reason": "forged_evil_status",
+                        "detail": {
+                            "status": "forged_evil_status",
+                            "current_version": "0.3.1",
+                            "target_version": "v0.3.2",
+                            "detail": "",
+                        },
+                    },
+                }
+            )
+            ack2 = ws.receive_json()
+            assert ack2["type"] == "event_ack"
+            assert ack2["payload"]["ok"] is True
+            assert ack2["payload"]["status"] == "unknown"
+
+            # Reset cooldown directly and send empty-detail dict to confirm raw dict is never stringified into summary
+            app.state.agent_hub._update_log_at.clear()
+            ws.send_json(
+                {
+                    "v": 1,
+                    "id": "ev_upd_3",
+                    "type": "event",
+                    "payload": {
+                        "kind": "update_result",
+                        "detail": {
+                            "status": "up_to_date",
+                            "current_version": "0.3.2",
+                            "target_version": "0.3.2",
+                            "detail": "",
+                        },
+                    },
+                }
+            )
+            ack3 = ws.receive_json()
+            assert ack3["type"] == "event_ack"
+            assert ack3["payload"]["status"] == "up_to_date"
+
         events = app.state.parental.store.list_events(limit=20)
-        assert any(e["event_type"] == "agent_update" and "v0.3.2" in e["summary"] for e in events)
+        upd_events = [e for e in events if e["event_type"] == "agent_update"]
+        # Only ev_upd_1 and ev_upd_3 should be logged (ev_upd_2 was throttled)
+        assert len(upd_events) == 2, f"Expected 2 agent_update events, got {upd_events}"
+        assert any("v0.3.2" in e["summary"] for e in upd_events)
+        assert all("{" not in e["summary"] and "}" not in e["summary"] for e in upd_events)
 

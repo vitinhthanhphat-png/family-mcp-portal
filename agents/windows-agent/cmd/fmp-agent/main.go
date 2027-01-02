@@ -56,6 +56,7 @@ func main() {
 		flagCode      = flag.String("code", "", "8-character pairing code from Family MCP Portal (e.g. A7K9-M2X4)")
 		flagCodeStdin = flag.Bool("code-stdin", false, "Read pairing code from stdin (prevents exposing code in process command line)")
 		flagDataDir   = flag.String("data-dir", "", "Override state directory (default C:\\ProgramData\\FamilyMCP)")
+		flagRepo      = flag.String("repo", "", "Override GitHub owner/repo for manual --check-update/--update (defaults to official repo)")
 	)
 	flag.Parse()
 
@@ -73,7 +74,7 @@ func main() {
 		return
 	}
 
-	dataDir := config.ResolveDataDir(*flagDataDir)
+	dataDir := config.ResolveDataDirSecure(*flagDataDir, storage.IsElevatedOrSystem())
 
 	switch {
 	case *modePair:
@@ -108,12 +109,12 @@ func main() {
 		}
 		fmt.Printf("Uninstalled Windows service %s\n", service.ServiceName)
 	case *modeCheckUpdate:
-		if err := runCheckUpdate(dataDir); err != nil {
+		if err := runCheckUpdate(*flagRepo); err != nil {
 			fmt.Fprintf(os.Stderr, "check-update failed: %v\n", err)
 			os.Exit(1)
 		}
 	case *modeUpdate:
-		if err := runUpdate(dataDir); err != nil {
+		if err := runUpdate(*flagRepo); err != nil {
 			fmt.Fprintf(os.Stderr, "update failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -180,15 +181,16 @@ func runPair(dataDir, serverURL, pairingCode string) error {
 	return nil
 }
 
-func loadUpdaterRepo(dataDir string) string {
-	if cfg, err := config.Load(dataDir); err == nil && strings.TrimSpace(cfg.GitHubRepo) != "" {
-		return cfg.GitHubRepo
+func resolveUpdaterRepo(explicitRepo string) string {
+	if trimmed := strings.TrimSpace(explicitRepo); trimmed != "" {
+		return trimmed
 	}
-	return config.DefaultGitHubRepo
+	// Pin OTA updates strictly to the compiled-in official repo (never read from config.json).
+	return updater.DefaultGitHubRepo
 }
 
-func runCheckUpdate(dataDir string) error {
-	cli, err := updater.NewClient(loadUpdaterRepo(dataDir))
+func runCheckUpdate(explicitRepo string) error {
+	cli, err := updater.NewClient(resolveUpdaterRepo(explicitRepo))
 	if err != nil {
 		return err
 	}
@@ -203,12 +205,12 @@ func runCheckUpdate(dataDir string) error {
 	return nil
 }
 
-func runUpdate(dataDir string) error {
+func runUpdate(explicitRepo string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
 	}
-	cli, err := updater.NewClient(loadUpdaterRepo(dataDir))
+	cli, err := updater.NewClient(resolveUpdaterRepo(explicitRepo))
 	if err != nil {
 		return err
 	}

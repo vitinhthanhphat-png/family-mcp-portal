@@ -46,6 +46,9 @@ CLOCK_SKEW_THRESHOLD_SEC = 120
 
 ALLOWED_AGENT_COMMANDS = frozenset({"lock_now", "unlock_until", "kill_app", "toast", "sync_policy", "check_update"})
 ALLOWED_AGENT_STATES = frozenset({"online", "locked", "idle", "studying", "offline"})
+ALLOWED_UPDATE_STATUSES = frozenset({"up_to_date", "updated_restarting", "error", "checking", "skipped", "unknown"})
+UPDATE_RESULT_LOG_COOLDOWN_SEC = 10.0
+MAX_UPDATE_LOG_TRACKED = 512
 FORBIDDEN_PRIVACY_FIELDS = frozenset(
     {
         "window_title",
@@ -242,8 +245,21 @@ class AgentWssHub:
     def __init__(self) -> None:
         self._connections: dict[str, WebSocket] = {}
         self._meta: dict[str, dict[str, Any]] = {}
+        self._update_log_at: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._service: ParentalService | None = None
+
+    def should_log_update_result(self, endpoint_id: str, now_mono: float | None = None) -> bool:
+        """Throttle update_result DB event logging per endpoint to prevent log eviction DoS."""
+        now = time.monotonic() if now_mono is None else now_mono
+        prev = self._update_log_at.get(endpoint_id)
+        if prev is not None and (now - prev) < UPDATE_RESULT_LOG_COOLDOWN_SEC:
+            return False
+        if endpoint_id not in self._update_log_at and len(self._update_log_at) >= MAX_UPDATE_LOG_TRACKED:
+            oldest_key = min(self._update_log_at, key=self._update_log_at.__getitem__)
+            self._update_log_at.pop(oldest_key, None)
+        self._update_log_at[endpoint_id] = now
+        return True
 
     def bind_service(self, service: ParentalService) -> None:
         self._service = service
@@ -1126,26 +1142,30 @@ async def _dispatch_agent_message(
             return
 
         if kind == "update_result":
-            detail_obj = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
-            upd_status = _sanitize_text(detail_obj.get("status") or payload.get("reason") or "unknown", 32) or "unknown"
+            raw_detail = payload.get("detail")
+            detail_obj = raw_detail if isinstance(raw_detail, dict) else {}
+            raw_status = (_sanitize_text(detail_obj.get("status") or payload.get("reason") or "unknown", 32) or "unknown").lower()
+            upd_status = raw_status if raw_status in ALLOWED_UPDATE_STATUSES else "unknown"
             cur_ver = _sanitize_text(detail_obj.get("current_version") or "", 40)
             target_ver = _sanitize_text(detail_obj.get("target_version") or "", 40)
-            upd_detail = _sanitize_text(detail_obj.get("detail") or payload.get("detail") or "", 160)
-            sev = "warn" if upd_status == "error" else "info"
-            ver_part = f" ({cur_ver} -> {target_ver})" if (cur_ver or target_ver) else ""
-            svc.store.log_event(
-                child_id=child_id,
-                endpoint_id=endpoint_id,
-                event_type="agent_update",
-                severity=sev,
-                actor=endpoint_id,
-                summary=f"Cập nhật Agent '{ep['name']}': {upd_status}{ver_part} {upd_detail}".strip(),
-                meta={
-                    "status": upd_status,
-                    "current_version": cur_ver,
-                    "target_version": target_ver,
-                },
-            )
+            raw_msg = detail_obj.get("detail") if isinstance(raw_detail, dict) else raw_detail
+            upd_detail = _sanitize_text(raw_msg or "", 160)
+            if hub.should_log_update_result(endpoint_id):
+                sev = "warn" if upd_status == "error" else "info"
+                ver_part = f" ({cur_ver} -> {target_ver})" if (cur_ver or target_ver) else ""
+                svc.store.log_event(
+                    child_id=child_id,
+                    endpoint_id=endpoint_id,
+                    event_type="agent_update",
+                    severity=sev,
+                    actor=endpoint_id,
+                    summary=f"Cập nhật Agent '{ep['name']}': {upd_status}{ver_part} {upd_detail}".strip(),
+                    meta={
+                        "status": upd_status,
+                        "current_version": cur_ver,
+                        "target_version": target_ver,
+                    },
+                )
             await hub._send_envelope(
                 endpoint_id,
                 "event_ack",

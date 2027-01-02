@@ -24,7 +24,6 @@ func TestValidateDownloadURL(t *testing.T) {
 		"https://github.com/vitinhthanhphat-png/family-mcp-portal/releases/download/v0.3.2/fmp-agent-windows-amd64.exe",
 		"https://objects.githubusercontent.com/github-production-release-asset/123",
 		"https://release-assets.githubusercontent.com/abc",
-		"https://codeload.github.com/owner/repo/tar.gz/v0.3.2",
 	}
 	for _, u := range okURLs {
 		if _, err := ValidateDownloadURL(u); err != nil {
@@ -40,6 +39,8 @@ func TestValidateDownloadURL(t *testing.T) {
 		"https://github.com.evil.com/a.exe",
 		"https://user:pass@github.com/a.exe",
 		"https://127.0.0.1/a.exe",
+		"https://codeload.github.com/a/b/tar.gz/v1",
+		"https://github.com:8443/a.exe",
 	}
 	for _, u := range badURLs {
 		if _, err := ValidateDownloadURL(u); !errors.Is(err, ErrDisallowedHost) {
@@ -70,6 +71,25 @@ func TestClientRedirectBlocksDisallowedHost(t *testing.T) {
 	}
 	if err := cli.checkRedirect(req, make([]*http.Request, MaxRedirects)); !errors.Is(err, ErrDisallowedHost) {
 		t.Fatalf("expected checkRedirect to reject > MaxRedirects, got %v", err)
+	}
+
+	// Cross-repo github.com asset path must be rejected even on allowlisted host.
+	if _, err := cli.validateReleaseAssetURL("https://github.com/attacker/evil/releases/download/v9.9.9/fmp-agent-windows-amd64.exe"); !errors.Is(err, ErrDisallowedHost) {
+		t.Fatalf("expected validateReleaseAssetURL to reject foreign repo path, got %v", err)
+	}
+	if _, err := cli.validateReleaseAssetURL("https://github.com/" + DefaultGitHubRepo + "/releases/download/v0.3.2/fmp-agent-windows-amd64.exe"); err != nil {
+		t.Fatalf("expected validateReleaseAssetURL to allow official repo path, got %v", err)
+	}
+	// Cross-host redirect must strip Authorization and Cookie headers.
+	origReq, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/a/b/releases/latest", nil)
+	nextReq, _ := http.NewRequest(http.MethodGet, "https://objects.githubusercontent.com/asset/1", nil)
+	nextReq.Header.Set("Authorization", "Bearer secret")
+	nextReq.Header.Set("Cookie", "sid=secret")
+	if err := cli.checkRedirect(nextReq, []*http.Request{origReq}); err != nil {
+		t.Fatalf("expected redirect to allowed CDN host, got %v", err)
+	}
+	if nextReq.Header.Get("Authorization") != "" || nextReq.Header.Get("Cookie") != "" {
+		t.Fatal("expected Authorization/Cookie stripped on cross-host redirect")
 	}
 }
 
