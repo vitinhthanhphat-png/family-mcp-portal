@@ -44,7 +44,7 @@ WS_RATE_BURST = 20.0
 HEARTBEAT_INTERVAL_SEC = 30
 CLOCK_SKEW_THRESHOLD_SEC = 120
 
-ALLOWED_AGENT_COMMANDS = frozenset({"lock_now", "unlock_until", "kill_app", "toast", "sync_policy"})
+ALLOWED_AGENT_COMMANDS = frozenset({"lock_now", "unlock_until", "kill_app", "toast", "sync_policy", "check_update"})
 ALLOWED_AGENT_STATES = frozenset({"online", "locked", "idle", "studying", "offline"})
 FORBIDDEN_PRIVACY_FIELDS = frozenset(
     {
@@ -405,6 +405,9 @@ class AgentWssHub:
             if not message:
                 raise ValueError("Lệnh toast yêu cầu nội dung thông báo (message).")
             return {"title": title, "message": message}
+        if action == "check_update":
+            # SEC-23: Zero URL/repo parameters accepted from remote commands.
+            return {}
         return {}
 
     async def send_command(
@@ -1120,6 +1123,35 @@ async def _dispatch_agent_message(
                 summary=f"Thiết bị '{ep['name']}' tắt sạch (clean_shutdown).",
             )
             await hub._send_envelope(endpoint_id, "event_ack", {"ok": True, "kind": "clean_shutdown"}, msg_id=msg_id or None)
+            return
+
+        if kind == "update_result":
+            detail_obj = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
+            upd_status = _sanitize_text(detail_obj.get("status") or payload.get("reason") or "unknown", 32) or "unknown"
+            cur_ver = _sanitize_text(detail_obj.get("current_version") or "", 40)
+            target_ver = _sanitize_text(detail_obj.get("target_version") or "", 40)
+            upd_detail = _sanitize_text(detail_obj.get("detail") or payload.get("detail") or "", 160)
+            sev = "warn" if upd_status == "error" else "info"
+            ver_part = f" ({cur_ver} -> {target_ver})" if (cur_ver or target_ver) else ""
+            svc.store.log_event(
+                child_id=child_id,
+                endpoint_id=endpoint_id,
+                event_type="agent_update",
+                severity=sev,
+                actor=endpoint_id,
+                summary=f"Cập nhật Agent '{ep['name']}': {upd_status}{ver_part} {upd_detail}".strip(),
+                meta={
+                    "status": upd_status,
+                    "current_version": cur_ver,
+                    "target_version": target_ver,
+                },
+            )
+            await hub._send_envelope(
+                endpoint_id,
+                "event_ack",
+                {"ok": True, "kind": "update_result", "status": upd_status},
+                msg_id=msg_id or None,
+            )
             return
 
         await hub._send_envelope(

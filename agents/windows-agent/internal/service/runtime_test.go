@@ -6,6 +6,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/protocol"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/storage"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/transport"
+	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/updater"
 )
 
 type blockingWriter struct {
@@ -183,4 +185,52 @@ func TestOnPolicySync_MonotonicEpochAndForwardDateResetOnly_MED03(t *testing.T) 
 		t.Fatalf("expected forward date advance to reset localUsedSec, got date=%q used=%d", rt.localDate, rt.localUsedSec)
 	}
 	rt.mu.Unlock()
+}
+
+func TestRuntime_TriggerUpdateCheckEmitsEventAndSignalsRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.ServerURL = "http://127.0.0.1:8080"
+	cfg.EndpointID = "ep_upd"
+	cfg.ChildID = "chd_upd"
+	if err := config.Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.SaveCredentials(dir, storage.Credentials{AgentToken: "fmp_ag_runtime_upd_tok"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(dir, "0.3.1-dev")
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	rt.exePathOverride = dir + "/fmp-agent.exe"
+	rt.updateFn = func(_ context.Context, _ string, curVer string) (updater.UpdateOutcome, error) {
+		return updater.UpdateOutcome{
+			Updated:        true,
+			CurrentVersion: curVer,
+			TargetVersion:  "v0.3.2",
+		}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rt.TriggerUpdateCheck()
+	runErr := rt.Run(ctx)
+	if !errors.Is(runErr, ErrRestartForUpdate) {
+		t.Fatalf("expected ErrRestartForUpdate, got %v", runErr)
+	}
+
+	_, events := rt.cli.SnapshotQueues()
+	found := false
+	for _, ev := range events {
+		if ev.Kind == protocol.EventUpdateResult && ev.Detail["status"] == "updated_restarting" && ev.Detail["target_version"] == "v0.3.2" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected update_result event queued, got %+v", events)
+	}
 }

@@ -321,13 +321,27 @@ func TestEnforcer_LocksBeforeAsyncNotifyAndSkipsSession0_HIGH07_MED01(t *testing
 	}
 
 	orderMu.Lock()
-	firstEvent := ""
-	if len(events) > 0 {
-		firstEvent = events[0]
-	}
+	gotEvents := append([]string(nil), events...)
 	orderMu.Unlock()
-	if firstEvent != "lock" {
-		t.Fatalf("HIGH-07 violation: expected lock before notify, got events=%v", events)
+	if len(gotEvents) == 0 || gotEvents[0] != "lock" {
+		t.Fatalf("HIGH-07 violation: expected lock before notify, got events=%v", gotEvents)
+	}
+}
+
+func TestEnforcer_CheckUpdateHook(t *testing.T) {
+	called := false
+	enf := New(&fakeProcMgr{sessionID: 1, hasSession: true}, &fakeLocker{}, &fakeNotifier{}, Hooks{
+		OnCheckUpdate: func() { called = true },
+	})
+	now := int64(1798468200)
+	ack := enf.ExecuteCommand(context.Background(), protocol.CommandPayload{
+		CmdID:           "cmd_upd_1",
+		Action:          protocol.ActionCheckUpdate,
+		IssuedUTCEpoch:  now,
+		ExpiresUTCEpoch: now + 60,
+	}, now)
+	if !ack.OK || ack.Detail != "update_check_triggered" || !called {
+		t.Fatalf("expected check_update hook invoked, got ack=%+v called=%v", ack, called)
 	}
 }
 

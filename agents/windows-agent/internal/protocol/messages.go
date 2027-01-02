@@ -52,11 +52,13 @@ const (
 	ActionKillApp     = "kill_app"
 	ActionToast       = "toast"
 	ActionSyncPolicy  = "sync_policy"
+	ActionCheckUpdate = "check_update"
 
 	// Event kinds and tamper reasons.
 	EventTamperAlert   = "tamper_alert"
 	EventTimeRequest   = "time_request"
 	EventCleanShutdown = "clean_shutdown"
+	EventUpdateResult  = "update_result"
 
 	TamperClockSkewDetected = "clock_skew_detected"
 	TamperAdminUserDetected = "admin_user_detected"
@@ -85,9 +87,10 @@ var allowedActions = map[string]struct{}{
 	ActionKillApp:     {},
 	ActionToast:       {},
 	ActionSyncPolicy:  {},
+	ActionCheckUpdate: {},
 }
 
-// IsAllowedAction enforces the SEC-23 closed 5-action enum.
+// IsAllowedAction enforces the SEC-23 closed 6-action enum.
 // Arbitrary shell/cmd/powershell actions are unconditionally rejected.
 func IsAllowedAction(action string) bool {
 	_, ok := allowedActions[action]

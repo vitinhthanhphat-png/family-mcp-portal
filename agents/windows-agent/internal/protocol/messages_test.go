@@ -11,7 +11,7 @@ import (
 )
 
 func TestActionAllowlist_SEC23(t *testing.T) {
-	allowed := []string{ActionLockNow, ActionUnlockUntil, ActionKillApp, ActionToast, ActionSyncPolicy}
+	allowed := []string{ActionLockNow, ActionUnlockUntil, ActionKillApp, ActionToast, ActionSyncPolicy, ActionCheckUpdate}
 	for _, a := range allowed {
 		if !IsAllowedAction(a) {
 			t.Errorf("expected allowed action %q", a)

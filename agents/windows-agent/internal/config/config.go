@@ -14,18 +14,21 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
 
 const (
-	DefaultWindowsDataDir = `C:\ProgramData\FamilyMCP`
-	DefaultPipeName       = `\\.\pipe\FamilyMCP-Agent-IPC-v1`
-	DefaultWSPath         = "/ws/agent"
-	DefaultTimezone       = "Asia/Ho_Chi_Minh"
-	DefaultHeartbeatSec   = 30
-	DefaultIdleSec        = 120
-	EnvDataDir            = "FMP_AGENT_DATA_DIR"
+	DefaultWindowsDataDir  = `C:\ProgramData\FamilyMCP`
+	DefaultPipeName        = `\\.\pipe\FamilyMCP-Agent-IPC-v1`
+	DefaultWSPath          = "/ws/agent"
+	DefaultTimezone        = "Asia/Ho_Chi_Minh"
+	DefaultHeartbeatSec    = 30
+	DefaultIdleSec         = 120
+	DefaultGitHubRepo      = "vitinhthanhphat-png/family-mcp-portal"
+	DefaultAutoUpdateHours = 6
+	EnvDataDir             = "FMP_AGENT_DATA_DIR"
 )
 
 var (
@@ -33,31 +36,59 @@ var (
 	ErrInvalidURL = errors.New("invalid server url")
 	// ErrTLSRequired indicates plaintext HTTP/WS was requested for a non-LAN/non-loopback host (SEC-22).
 	ErrTLSRequired = errors.New("tls required (https/wss) for public or non-lan hosts")
+	// ErrInvalidGitHubRepo indicates a malformed owner/repo string for OTA updates.
+	ErrInvalidGitHubRepo = errors.New("invalid github repo (expected owner/repo)")
+
+	githubRepoRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 )
 
 // AgentConfig holds non-secret operational settings stored in config.json.
 // The agent token (fmp_ag_*) is NEVER stored in AgentConfig; it is encrypted via DPAPI in credentials.dpapi.
 type AgentConfig struct {
-	ServerURL            string `json:"server_url"`
-	EndpointID           string `json:"endpoint_id"`
-	ChildID              string `json:"child_id"`
-	WSPath               string `json:"ws_path"`
-	ProtocolVersion      int    `json:"protocol_version"`
-	HeartbeatIntervalSec int    `json:"heartbeat_interval_sec"`
-	IdleThresholdSec     int    `json:"idle_threshold_sec"`
-	Timezone             string `json:"timezone"`
-	PipeName             string `json:"pipe_name"`
+	ServerURL               string `json:"server_url"`
+	EndpointID              string `json:"endpoint_id"`
+	ChildID                 string `json:"child_id"`
+	WSPath                  string `json:"ws_path"`
+	ProtocolVersion         int    `json:"protocol_version"`
+	HeartbeatIntervalSec    int    `json:"heartbeat_interval_sec"`
+	IdleThresholdSec        int    `json:"idle_threshold_sec"`
+	Timezone                string `json:"timezone"`
+	PipeName                string `json:"pipe_name"`
+	GitHubRepo              string `json:"github_repo,omitempty"`
+	AutoUpdateEnabled       *bool  `json:"auto_update_enabled,omitempty"`
+	AutoUpdateIntervalHours int    `json:"auto_update_interval_hours,omitempty"`
+}
+
+// IsAutoUpdateEnabled returns true unless auto_update_enabled is explicitly set to false.
+func (c AgentConfig) IsAutoUpdateEnabled() bool {
+	if c.AutoUpdateEnabled == nil {
+		return true
+	}
+	return *c.AutoUpdateEnabled
+}
+
+// ValidateGitHubRepo validates an "owner/repo" string against path traversal and unexpected characters.
+func ValidateGitHubRepo(repo string) error {
+	cleaned := strings.TrimSpace(repo)
+	if cleaned == "" || strings.Contains(cleaned, "..") || !githubRepoRE.MatchString(cleaned) {
+		return fmt.Errorf("%w: %q", ErrInvalidGitHubRepo, repo)
+	}
+	return nil
 }
 
 // DefaultConfig returns sane defaults for a newly paired Windows agent.
 func DefaultConfig() AgentConfig {
+	autoUpd := true
 	return AgentConfig{
-		WSPath:               DefaultWSPath,
-		ProtocolVersion:      1,
-		HeartbeatIntervalSec: DefaultHeartbeatSec,
-		IdleThresholdSec:     DefaultIdleSec,
-		Timezone:             DefaultTimezone,
-		PipeName:             DefaultPipeName,
+		WSPath:                  DefaultWSPath,
+		ProtocolVersion:         1,
+		HeartbeatIntervalSec:    DefaultHeartbeatSec,
+		IdleThresholdSec:        DefaultIdleSec,
+		Timezone:                DefaultTimezone,
+		PipeName:                DefaultPipeName,
+		GitHubRepo:              DefaultGitHubRepo,
+		AutoUpdateEnabled:       &autoUpd,
+		AutoUpdateIntervalHours: DefaultAutoUpdateHours,
 	}
 }
 
@@ -109,6 +140,9 @@ func Load(dataDir string) (AgentConfig, error) {
 			return cfg, err
 		}
 	}
+	if err := ValidateGitHubRepo(cfg.GitHubRepo); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 
@@ -119,6 +153,9 @@ func Save(dataDir string, cfg AgentConfig) error {
 		if _, err := ValidateServerURL(cfg.ServerURL); err != nil {
 			return err
 		}
+	}
+	if err := ValidateGitHubRepo(cfg.GitHubRepo); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
@@ -174,6 +211,14 @@ func (c *AgentConfig) ApplyDefaults() {
 	}
 	if strings.TrimSpace(c.PipeName) == "" {
 		c.PipeName = DefaultPipeName
+	}
+	if strings.TrimSpace(c.GitHubRepo) == "" {
+		c.GitHubRepo = DefaultGitHubRepo
+	}
+	if c.AutoUpdateIntervalHours <= 0 {
+		c.AutoUpdateIntervalHours = DefaultAutoUpdateHours
+	} else if c.AutoUpdateIntervalHours > 168 {
+		c.AutoUpdateIntervalHours = 168
 	}
 }
 

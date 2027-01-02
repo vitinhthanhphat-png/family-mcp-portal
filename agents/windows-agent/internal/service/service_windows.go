@@ -89,10 +89,11 @@ func (h *windowsServiceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, 
 	defer cancel()
 
 	var wg sync.WaitGroup
+	rtErrCh := make(chan error, 1)
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		_ = rt.Run(ctx)
+		rtErrCh <- rt.Run(ctx)
 	}()
 	go func() {
 		defer wg.Done()
@@ -110,33 +111,53 @@ func (h *windowsServiceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, 
 
 	changes <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
 
-	for req := range r {
-		switch req.Cmd {
-		case svc.Interrogate:
-			changes <- req.CurrentStatus
-
-		case svc.SessionChange:
-			switch req.EventType {
-			case wtsSessionLock, wtsSessionLogoff, wtsConsoleDisconnect:
-				rt.NotifyScreenLocked(true)
-			case wtsSessionUnlock, wtsSessionLogon, wtsConsoleConnect:
-				rt.NotifyScreenLocked(false)
-				if sid, ok := winapi.ActiveConsoleSessionID(); ok {
-					go rt.CheckInteractiveAdmin(ctx, sid)
-				}
+	for {
+		select {
+		case rtErr := <-rtErrCh:
+			if errors.Is(rtErr, ErrRestartForUpdate) {
+				log.Printf("[service] restarting for staged self-update via SCM recovery")
+				changes <- svc.Status{State: svc.StopPending}
+				cancel()
+				wg.Wait()
+				return false, 1
 			}
-
-		case svc.Stop, svc.Shutdown:
 			changes <- svc.Status{State: svc.StopPending}
 			cancel()
 			wg.Wait()
+			if rtErr != nil {
+				return false, 1
+			}
 			return false, 0
+
+		case req, ok := <-r:
+			if !ok {
+				cancel()
+				wg.Wait()
+				return false, 0
+			}
+			switch req.Cmd {
+			case svc.Interrogate:
+				changes <- req.CurrentStatus
+
+			case svc.SessionChange:
+				switch req.EventType {
+				case wtsSessionLock, wtsSessionLogoff, wtsConsoleDisconnect:
+					rt.NotifyScreenLocked(true)
+				case wtsSessionUnlock, wtsSessionLogon, wtsConsoleConnect:
+					rt.NotifyScreenLocked(false)
+					if sid, ok := winapi.ActiveConsoleSessionID(); ok {
+						go rt.CheckInteractiveAdmin(ctx, sid)
+					}
+				}
+
+			case svc.Stop, svc.Shutdown:
+				changes <- svc.Status{State: svc.StopPending}
+				cancel()
+				wg.Wait()
+				return false, 0
+			}
 		}
 	}
-
-	cancel()
-	wg.Wait()
-	return false, 0
 }
 
 func serveNamedPipeLoop(ctx context.Context, rt *Runtime) {
@@ -354,12 +375,14 @@ func InstallService(exePath string) error {
 	}
 	defer s.Close()
 
-	// Configure resilient auto-recovery (restart on failure after 5s, 15s, 30s).
+	// Configure resilient auto-recovery (restart on failure after 5s, 15s, 30s),
+	// including non-crash error exit codes used to activate OTA self-updates.
 	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
 		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 15 * time.Second},
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
 	}, 86400)
+	_ = s.SetRecoveryActionsOnNonCrashFailures(true)
 
 	return nil
 }

@@ -8,6 +8,7 @@ package service
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/clock"
@@ -34,9 +36,13 @@ const (
 	ServiceDisplayName = "Family MCP Parental Agent"
 	ServiceDescription = "Family MCP Portal Windows Parental Control Service (Session 0 SYSTEM)"
 
-	notifierQueueCap          = 16
+	notifierQueueCap           = 16
 	timeRequestRateLimitWindow = 60 * time.Second
+	initialAutoUpdateDelay     = 3 * time.Minute
 )
+
+// ErrRestartForUpdate signals Windows SCM to restart the service so a newly swapped binary activates.
+var ErrRestartForUpdate = errors.New("restart required to activate staged self-update")
 
 type toastNotification struct {
 	title          string
@@ -176,6 +182,15 @@ type Runtime struct {
 	lastSkewAlertUTC  int64
 	lastAdminAlertUTC int64
 	evalTriggerCh     chan struct{}
+
+	updaterCli       *updater.Client
+	updateFn         func(ctx context.Context, currentExe, currentVersion string) (updater.UpdateOutcome, error)
+	exePathOverride  string
+	updateMu         sync.Mutex
+	updateTriggerCh  chan struct{}
+	restartForUpdate atomic.Bool
+	runCancelMu      sync.Mutex
+	runCancel        context.CancelFunc
 }
 
 // NewRuntime loads config, DPAPI credentials, and HMAC-verified offline state from dataDir.
@@ -193,16 +208,23 @@ func NewRuntime(dataDir, version string) (*Runtime, error) {
 	notif := newPipeNotifier(enforcer.OSNotifier{ProcMgr: enforcer.OSProcessManager{}})
 	bootID := protocol.NewBootID()
 
+	updCli, updErr := updater.NewClient(cfg.GitHubRepo)
+	if updErr != nil {
+		updCli, _ = updater.NewClient(updater.DefaultGitHubRepo)
+	}
+
 	r := &Runtime{
-		dataDir:       dataDir,
-		version:       version,
-		bootID:        bootID,
-		cfg:           cfg,
-		token:         creds.AgentToken,
-		clk:           clk,
-		notif:         notif,
-		bucketApps:    make(map[string]int),
-		evalTriggerCh: make(chan struct{}, 4),
+		dataDir:         dataDir,
+		version:         version,
+		bootID:          bootID,
+		cfg:             cfg,
+		token:           creds.AgentToken,
+		clk:             clk,
+		notif:           notif,
+		bucketApps:      make(map[string]int),
+		evalTriggerCh:   make(chan struct{}, 4),
+		updaterCli:      updCli,
+		updateTriggerCh: make(chan struct{}, 1),
 	}
 
 	r.enf = enforcer.New(
@@ -216,6 +238,7 @@ func NewRuntime(dataDir, version string) (*Runtime, error) {
 			OnSyncRequested: func() {
 				r.triggerEval()
 			},
+			OnCheckUpdate: r.TriggerUpdateCheck,
 		},
 	)
 
@@ -283,36 +306,179 @@ func NewRuntime(dataDir, version string) (*Runtime, error) {
 	cli.RestoreQueues(restoredUsage, restoredEvents)
 	r.cli = cli
 
-	// Remove any leftover .old executable from a prior self-update.
+	// Remove stale staging/failed files while keeping .old available for --rollback.
 	if exe, err := os.Executable(); err == nil {
-		updater.CleanupOldBinary(exe)
+		updater.CleanupStaleStagingFiles(exe)
 	}
 
 	return r, nil
 }
 
-// Run starts the transport, telemetry/enforcement loops, and blocks until ctx is cancelled.
+// Run starts the transport, telemetry/enforcement, and OTA update loops, blocking until cancelled or update restarts.
 func (r *Runtime) Run(ctx context.Context) error {
+	runCtx, runCancel := context.WithCancel(ctx)
+	r.runCancelMu.Lock()
+	r.runCancel = runCancel
+	r.runCancelMu.Unlock()
+	defer func() {
+		r.runCancelMu.Lock()
+		r.runCancel = nil
+		r.runCancelMu.Unlock()
+		runCancel()
+	}()
+
 	var wg sync.WaitGroup
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = r.cli.Run(ctx)
+		_ = r.cli.Run(runCtx)
 	}()
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		r.telemetryAndPolicyLoop(ctx)
+		r.telemetryAndPolicyLoop(runCtx)
 	}()
 
-	<-ctx.Done()
-	r.cli.SendCleanShutdown("service_stop")
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.autoUpdateLoop(runCtx)
+	}()
+
+	<-runCtx.Done()
+	reason := "service_stop"
+	if r.restartForUpdate.Load() {
+		reason = "self_update_restart"
+	}
+	r.cli.SendCleanShutdown(reason)
 	r.persistState()
 	r.notif.Close()
 	wg.Wait()
+	if r.restartForUpdate.Load() {
+		return ErrRestartForUpdate
+	}
 	return nil
+}
+
+// TriggerUpdateCheck schedules an immediate non-blocking OTA self-update check.
+func (r *Runtime) TriggerUpdateCheck() {
+	if r.updateTriggerCh == nil {
+		return
+	}
+	select {
+	case r.updateTriggerCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Runtime) autoUpdateLoop(ctx context.Context) {
+	if r.updaterCli == nil && r.updateFn == nil {
+		return
+	}
+	isDev := strings.Contains(strings.ToLower(r.version), "-dev")
+	autoEnabled := r.cfg.IsAutoUpdateEnabled() && !isDev
+	intervalHrs := r.cfg.AutoUpdateIntervalHours
+	if intervalHrs <= 0 {
+		intervalHrs = config.DefaultAutoUpdateHours
+	}
+
+	var firstTimer *time.Timer
+	var firstCh <-chan time.Time
+	var periodicTicker *time.Ticker
+	var periodicCh <-chan time.Time
+	if autoEnabled {
+		firstTimer = time.NewTimer(initialAutoUpdateDelay)
+		firstCh = firstTimer.C
+		defer firstTimer.Stop()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			if periodicTicker != nil {
+				periodicTicker.Stop()
+			}
+			return
+		case <-firstCh:
+			firstCh = nil
+			r.performSelfUpdate(ctx)
+			periodicTicker = time.NewTicker(time.Duration(intervalHrs) * time.Hour)
+			periodicCh = periodicTicker.C
+		case <-periodicCh:
+			r.performSelfUpdate(ctx)
+		case <-r.updateTriggerCh:
+			r.performSelfUpdate(ctx)
+		}
+	}
+}
+
+func (r *Runtime) performSelfUpdate(ctx context.Context) {
+	if r.updaterCli == nil && r.updateFn == nil {
+		return
+	}
+	if !r.updateMu.TryLock() {
+		return
+	}
+	defer r.updateMu.Unlock()
+
+	exePath := strings.TrimSpace(r.exePathOverride)
+	if exePath == "" {
+		var err error
+		exePath, err = os.Executable()
+		if err != nil || strings.TrimSpace(exePath) == "" {
+			r.emitUpdateResult(ctx, "error", r.version, "", fmt.Sprintf("resolve executable: %v", err))
+			return
+		}
+	}
+	updCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	var (
+		outcome updater.UpdateOutcome
+		err     error
+	)
+	if r.updateFn != nil {
+		outcome, err = r.updateFn(updCtx, exePath, r.version)
+	} else {
+		outcome, err = r.updaterCli.DownloadAndApply(updCtx, exePath, r.version)
+	}
+	if err != nil {
+		log.Printf("[updater] self-update failed: %v", err)
+		r.emitUpdateResult(ctx, "error", r.version, outcome.TargetVersion, protocol.TruncateUTF8(err.Error(), 160))
+		return
+	}
+	if !outcome.Updated {
+		r.emitUpdateResult(ctx, "up_to_date", r.version, outcome.TargetVersion, "Đã ở phiên bản mới nhất.")
+		return
+	}
+
+	log.Printf("[updater] self-update staged %s -> %s; requesting restart", r.version, outcome.TargetVersion)
+	r.emitUpdateResult(ctx, "updated_restarting", r.version, outcome.TargetVersion, "Đã cập nhật và đang khởi động lại Agent.")
+	r.restartForUpdate.Store(true)
+	r.runCancelMu.Lock()
+	cancelFn := r.runCancel
+	r.runCancelMu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+}
+
+func (r *Runtime) emitUpdateResult(ctx context.Context, status, curVer, targetVer, detail string) {
+	if r.cli == nil {
+		return
+	}
+	r.cli.SendEvent(ctx, protocol.EventPayload{
+		Kind:   protocol.EventUpdateResult,
+		Reason: status,
+		Detail: map[string]any{
+			"status":          status,
+			"current_version": curVer,
+			"target_version":  targetVer,
+			"detail":          protocol.TruncateUTF8(detail, 160),
+		},
+	})
 }
 
 // NotifyScreenLocked updates interactive lock state from Windows SCM SessionChange notifications.

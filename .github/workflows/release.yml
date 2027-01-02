@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Phiên bản phát hành (không cần tiền tố v, ví dụ: 0.3.1)"
+        description: "Phiên bản phát hành (không cần tiền tố v, ví dụ: 0.3.2)"
         required: false
-        default: "0.3.1"
+        default: "0.3.2"
         type: string
 
 permissions: {}
@@ -68,7 +68,7 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
           else
-            RAW="${INPUT_VERSION:-0.3.1}"
+            RAW="${INPUT_VERSION:-0.3.2}"
             VERSION="${RAW#v}"
           fi
           SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'
@@ -106,8 +106,10 @@ jobs:
             go vet ./...
             go test -race -v ./...
             GOOS=windows go vet ./...
+            go run ./cmd/genwinres -version "${APP_VERSION}" -out ./cmd/fmp-agent
             CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=${APP_VERSION}" -o "${GITHUB_WORKSPACE}/agent-dist/fmp-agent-windows-amd64.exe" ./cmd/fmp-agent
             CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=${APP_VERSION}" -o "${GITHUB_WORKSPACE}/agent-dist/fmp-agent-windows-arm64.exe" ./cmd/fmp-agent
+            rm -f ./cmd/fmp-agent/rsrc_windows_*.syso
             cp packaging/install-windows-agent.ps1 "${GITHUB_WORKSPACE}/agent-dist/install-windows-agent.ps1"
           )
           ls -lh agent-dist/
@@ -142,7 +144,7 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
           else
-            RAW="${INPUT_VERSION:-0.3.1}"
+            RAW="${INPUT_VERSION:-0.3.2}"
             VERSION="${RAW#v}"
           fi
           SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'
@@ -210,7 +212,7 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
           else
-            RAW="${INPUT_VERSION:-0.3.1}"
+            RAW="${INPUT_VERSION:-0.3.2}"
             VERSION="${RAW#v}"
           fi
           SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'
@@ -308,7 +310,7 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ]; then
             VERSION="${REF_NAME#v}"
           else
-            RAW="${INPUT_VERSION:-0.3.1}"
+            RAW="${INPUT_VERSION:-0.3.2}"
             VERSION="${RAW#v}"
           fi
           SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'

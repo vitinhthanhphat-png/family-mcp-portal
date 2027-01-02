@@ -134,6 +134,7 @@ func (n OSNotifier) Notify(title, message string, _ bool) error {
 type Hooks struct {
 	OnUnlockUntil   func(untilUTCEpoch int64)
 	OnSyncRequested func()
+	OnCheckUpdate   func()
 }
 
 // Enforcer applies evaluated policies and executes validated closed-enum commands.
@@ -333,6 +334,18 @@ func (e *Enforcer) ExecuteCommand(_ context.Context, cmd protocol.CommandPayload
 			OK:        true,
 			AppliedAt: appliedAt,
 			Detail:    "sync_triggered",
+		}
+
+	case protocol.ActionCheckUpdate:
+		if e.hooks.OnCheckUpdate != nil {
+			e.hooks.OnCheckUpdate()
+		}
+		return protocol.CommandAckPayload{
+			CmdID:     cmd.CmdID,
+			Action:    cmd.Action,
+			OK:        true,
+			AppliedAt: appliedAt,
+			Detail:    "update_check_triggered",
 		}
 
 	default:

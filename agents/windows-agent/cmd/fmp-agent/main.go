@@ -9,6 +9,7 @@
 //   - --uninstall : Stop and remove Windows Service
 //   - --selftest  : Run built-in deterministic integrity & security checks (exit 0 on pass)
 //   - --version   : Print version and protocol info
+//go:generate go run ../genwinres -version 0.3.2 -out .
 package main
 
 import (
@@ -32,20 +33,24 @@ import (
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/service"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/storage"
 	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/transport"
+	"github.com/vitinhthanhphat-png/family-mcp-portal/agents/windows-agent/internal/updater"
 )
 
-// version is injected at release build time via -ldflags="-X main.version=0.3.0".
-var version = "0.3.0-dev"
+// version is injected at release build time via -ldflags="-X main.version=0.3.2".
+var version = "0.3.2-dev"
 
 func main() {
 	var (
-		modeService   = flag.Bool("service", false, "Run as Windows Service (Session 0 SYSTEM)")
-		modeUIHelper  = flag.Bool("ui-helper", false, "Run as interactive desktop UI helper (Session 1+)")
-		modePair      = flag.Bool("pair", false, "Pair this Windows endpoint with Family MCP Portal")
-		modeInstall   = flag.Bool("install", false, "Install Windows Service (requires Administrator)")
-		modeUninstall = flag.Bool("uninstall", false, "Uninstall Windows Service (requires Administrator)")
-		modeSelfTest  = flag.Bool("selftest", false, "Run deterministic self-test and exit")
-		modeVersion   = flag.Bool("version", false, "Print version information and exit")
+		modeService     = flag.Bool("service", false, "Run as Windows Service (Session 0 SYSTEM)")
+		modeUIHelper    = flag.Bool("ui-helper", false, "Run as interactive desktop UI helper (Session 1+)")
+		modePair        = flag.Bool("pair", false, "Pair this Windows endpoint with Family MCP Portal")
+		modeInstall     = flag.Bool("install", false, "Install Windows Service (requires Administrator)")
+		modeUninstall   = flag.Bool("uninstall", false, "Uninstall Windows Service (requires Administrator)")
+		modeCheckUpdate = flag.Bool("check-update", false, "Check GitHub Releases for a newer Windows Agent version")
+		modeUpdate      = flag.Bool("update", false, "Download, verify SHA-256 + selftest, and apply Windows Agent update")
+		modeRollback    = flag.Bool("rollback", false, "Roll back to previous fmp-agent.exe.old backup after selftest")
+		modeSelfTest    = flag.Bool("selftest", false, "Run deterministic self-test and exit")
+		modeVersion     = flag.Bool("version", false, "Print version information and exit")
 
 		flagServer    = flag.String("server", "", "Portal base URL for --pair (https:// for public hosts; http:// allowed on RFC1918 LAN)")
 		flagCode      = flag.String("code", "", "8-character pairing code from Family MCP Portal (e.g. A7K9-M2X4)")
@@ -102,6 +107,21 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("Uninstalled Windows service %s\n", service.ServiceName)
+	case *modeCheckUpdate:
+		if err := runCheckUpdate(dataDir); err != nil {
+			fmt.Fprintf(os.Stderr, "check-update failed: %v\n", err)
+			os.Exit(1)
+		}
+	case *modeUpdate:
+		if err := runUpdate(dataDir); err != nil {
+			fmt.Fprintf(os.Stderr, "update failed: %v\n", err)
+			os.Exit(1)
+		}
+	case *modeRollback:
+		if err := runRollback(); err != nil {
+			fmt.Fprintf(os.Stderr, "rollback failed: %v\n", err)
+			os.Exit(1)
+		}
 	case *modeUIHelper:
 		if err := service.RunUIHelper(dataDir); err != nil {
 			fmt.Fprintf(os.Stderr, "ui-helper exited with error: %v\n", err)
@@ -157,6 +177,67 @@ func runPair(dataDir, serverURL, pairingCode string) error {
 	storage.HardenDataDir(dataDir)
 
 	fmt.Printf("Paired successfully! endpoint_id=%s child_id=%s data_dir=%s\n", resp.EndpointID, resp.ChildID, dataDir)
+	return nil
+}
+
+func loadUpdaterRepo(dataDir string) string {
+	if cfg, err := config.Load(dataDir); err == nil && strings.TrimSpace(cfg.GitHubRepo) != "" {
+		return cfg.GitHubRepo
+	}
+	return config.DefaultGitHubRepo
+}
+
+func runCheckUpdate(dataDir string) error {
+	cli, err := updater.NewClient(loadUpdaterRepo(dataDir))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := cli.CheckLatest(ctx, version)
+	if err != nil {
+		return err
+	}
+	out, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(out))
+	return nil
+}
+
+func runUpdate(dataDir string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	cli, err := updater.NewClient(loadUpdaterRepo(dataDir))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	outcome, err := cli.DownloadAndApply(ctx, exe, version)
+	if err != nil {
+		return err
+	}
+	if !outcome.Updated {
+		fmt.Printf("Already up to date (current=%s latest=%s).\n", outcome.CurrentVersion, outcome.TargetVersion)
+		return nil
+	}
+	fmt.Printf("Updated successfully (%s -> %s). Restart service: Restart-Service %s\n",
+		outcome.CurrentVersion, outcome.TargetVersion, service.ServiceName)
+	return nil
+}
+
+func runRollback() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := updater.Rollback(ctx, exe, nil); err != nil {
+		return err
+	}
+	fmt.Printf("Rolled back to previous backup cleanly. Restart service: Restart-Service %s\n", service.ServiceName)
 	return nil
 }
 
@@ -233,6 +314,20 @@ func runSelfTest() error {
 	wall = time.Unix(1798468200-3600, 0).UTC()
 	if st := clk.CheckSkew(); !st.Detected || st.TrustedUTCSec != 1798468260 {
 		return fmt.Errorf("monotonic clock anti-rollback check failed: %+v", st)
+	}
+
+	// 6. OTA updater URL allowlist & semver anti-downgrade sanity check.
+	if _, err := updater.ValidateDownloadURL("http://github.com/a"); err == nil {
+		return errors.New("updater check failed: plaintext http://github.com was not rejected")
+	}
+	if _, err := updater.ValidateDownloadURL("https://evil.example.com/a"); err == nil {
+		return errors.New("updater check failed: non-GitHub host was not rejected")
+	}
+	if _, err := updater.ValidateDownloadURL("https://objects.githubusercontent.com/a"); err != nil {
+		return fmt.Errorf("updater check failed: valid GitHub asset host rejected: %w", err)
+	}
+	if cmp, err := updater.CompareSemver("0.3.2", "0.3.1"); err != nil || cmp <= 0 {
+		return fmt.Errorf("updater semver check failed: cmp=%d err=%v", cmp, err)
 	}
 
 	return nil

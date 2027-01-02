@@ -130,4 +130,35 @@ func TestSaveAndLoadConfig(t *testing.T) {
 	if out.ServerURL != in.ServerURL || out.EndpointID != in.EndpointID || out.ChildID != in.ChildID {
 		t.Fatalf("config roundtrip mismatch: got %+v want %+v", out, in)
 	}
+	if out.GitHubRepo != DefaultGitHubRepo || !out.IsAutoUpdateEnabled() || out.AutoUpdateIntervalHours != DefaultAutoUpdateHours {
+		t.Fatalf("unexpected OTA defaults: %+v", out)
+	}
+}
+
+func TestValidateGitHubRepoAndAutoUpdateBounds(t *testing.T) {
+	if err := ValidateGitHubRepo("vitinhthanhphat-png/family-mcp-portal"); err != nil {
+		t.Fatalf("expected valid repo, got %v", err)
+	}
+	for _, bad := range []string{"", "onlyowner", "../evil/repo", "a/b/c", "bad repo/name", "a/.."} {
+		if err := ValidateGitHubRepo(bad); !errors.Is(err, ErrInvalidGitHubRepo) {
+			t.Errorf("expected ErrInvalidGitHubRepo for %q, got %v", bad, err)
+		}
+	}
+
+	disabled := false
+	cfg := DefaultConfig()
+	cfg.AutoUpdateEnabled = &disabled
+	cfg.AutoUpdateIntervalHours = 999
+	cfg.ApplyDefaults()
+	if cfg.IsAutoUpdateEnabled() {
+		t.Fatal("expected IsAutoUpdateEnabled() == false")
+	}
+	if cfg.AutoUpdateIntervalHours != 168 {
+		t.Fatalf("expected interval clamped to 168, got %d", cfg.AutoUpdateIntervalHours)
+	}
+	cfg.AutoUpdateIntervalHours = 0
+	cfg.ApplyDefaults()
+	if cfg.AutoUpdateIntervalHours != DefaultAutoUpdateHours {
+		t.Fatalf("expected interval default %d, got %d", DefaultAutoUpdateHours, cfg.AutoUpdateIntervalHours)
+	}
 }

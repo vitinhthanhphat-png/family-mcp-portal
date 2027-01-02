@@ -162,6 +162,9 @@ function renderChildren(children){
         btns.push(el('button', { type: 'button', className: 'btn sec sm', dataset: { pcAction: 'pair-code', id: ep.id, name: ep.name } }, '🔗 Mã ghép'));
         btns.push(el('button', { type: 'button', className: 'btn warn sm', dataset: { pcAction: 'cmd-lock', id: ep.id, name: ep.name } }, '🔒 Khóa máy'));
         btns.push(el('button', { type: 'button', className: 'btn sec sm', dataset: { pcAction: 'cmd-toast', id: ep.id, name: ep.name } }, '💬 Nhắn màn hình'));
+        if(ep.platform === 'windows_agent'){
+          btns.push(el('button', { type: 'button', className: 'btn sec sm', dataset: { pcAction: 'cmd-update', id: ep.id, name: ep.name } }, '⬇️ Cập nhật'));
+        }
       }
       btns.push(el('button', { type: 'button', className: 'btn dan sm', dataset: { pcAction: 'del-ep', id: ep.id } }, 'Xóa'));
       return el('div', { className: 'ep-row' },
@@ -566,6 +569,17 @@ export function bindParentalEvents(){
           }),
         });
         setPcMsg(r.detail || r.summary_vi || `Đã gửi lời nhắn tới "${name || id}".`, false);
+      } else if(pcAction === 'cmd-update'){
+        if(!confirm(`Gửi lệnh kiểm tra & tự cập nhật Agent trên "${name || id}" từ GitHub Releases?`)) return;
+        const r = await api('/api/parental/endpoints/' + encodeURIComponent(id) + '/command', {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'check_update',
+            params: {},
+          }),
+        });
+        setPcMsg(r.detail || r.summary_vi || `Đã gửi lệnh kiểm tra cập nhật tới "${name || id}".`, false);
+        await loadParental();
       } else if(pcAction === 'decide'){
         btn.disabled = true;
         const body = { decision };

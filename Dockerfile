@@ -2,7 +2,7 @@
 # Multi-arch friendly (linux/amd64, linux/arm64) image for NAS, Raspberry Pi, Docker Desktop & VPS.
 FROM python:3.12-slim
 
-ARG APP_VERSION=0.3.1
+ARG APP_VERSION=0.3.2
 
 LABEL org.opencontainers.image.title="Family MCP Portal" \
       org.opencontainers.image.description="Self-hosted Docker Family MCP Portal for xiaozhi.me, Gemini Live, Standard MCP & TechshareVN R1 Music Server" \

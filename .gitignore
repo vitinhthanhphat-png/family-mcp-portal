@@ -15,6 +15,8 @@ music/
 *.db-wal
 *.db-shm
 *.exe
+*.syso
+agents/windows-agent/cmd/fmp-agent/rsrc_windows_*.syso
 *.dpapi
 *.key
 *.pem

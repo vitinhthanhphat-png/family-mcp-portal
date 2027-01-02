@@ -860,3 +860,70 @@ def test_phase2_ci_workflows_and_qr_static_audit():
             'setAttribute("style"',
         ):
             assert forbidden not in content, f"SEC-03/SEC-12 violation {forbidden!r} in {target_path.name}"
+
+
+def test_sec23_agent_check_update_strips_params_and_logs_update_result(tmp_path: Path):
+    admin_secret = f"Adm_{secrets.token_hex(8)}!"
+    cfg = _make_settings(tmp_path / "upd_ws", admin_password=admin_secret)
+    app = create_app(settings=cfg, start_wss=False)
+    admin_hdr = {"X-Admin-Password": admin_secret}
+
+    with TestClient(app) as client:
+        _, ep = _create_child_and_endpoint(client, admin_hdr, slug="be_upd", display_name="Bé Update")
+        ep_id = ep["id"]
+        paired = _pair_endpoint(client, admin_hdr, ep_id)
+        ag_tok = paired["agent_token"]
+        tok_hash = hashlib.sha256(ag_tok.encode("utf-8")).hexdigest()
+
+        with client.websocket_connect("/ws/agent", headers={"Authorization": f"Bearer {ag_tok}"}) as ws:
+            ws.send_json({"v": 1, "id": "h1", "type": "hello", "payload": {"agent_version": "0.3.1"}})
+            assert ws.receive_json()["type"] == "hello_ack"
+            assert ws.receive_json()["type"] == "policy_sync"
+
+            # Remote check_update MUST strip arbitrary url/repo params (SEC-23) and include valid cmd_hmac
+            r_cmd = client.post(
+                f"/api/parental/endpoints/{ep_id}/command",
+                headers=admin_hdr,
+                json={"action": "check_update", "params": {"url": "https://evil.example.com/a.exe", "repo": "evil/repo"}},
+            )
+            assert r_cmd.status_code == 200, r_cmd.text
+            cmd_res = r_cmd.json()
+            assert cmd_res["ok"] is True and cmd_res["delivered"] is True
+
+            pushed = ws.receive_json()
+            assert pushed["type"] == "command"
+            payload = pushed["payload"]
+            assert payload["action"] == "check_update"
+            assert payload["params"] == {}
+            got_hmac = payload.pop("cmd_hmac")
+            canon = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            expected_hmac = hmac.new(tok_hash.encode("utf-8"), canon, hashlib.sha256).hexdigest()
+            assert hmac.compare_digest(got_hmac, expected_hmac)
+
+            # Agent sends update_result event -> server acknowledges and records in parental_events
+            ws.send_json(
+                {
+                    "v": 1,
+                    "id": "ev_upd_1",
+                    "type": "event",
+                    "payload": {
+                        "kind": "update_result",
+                        "reason": "updated_restarting",
+                        "detail": {
+                            "status": "updated_restarting",
+                            "current_version": "0.3.1",
+                            "target_version": "v0.3.2",
+                            "detail": "Đã cập nhật và đang khởi động lại Agent.",
+                        },
+                    },
+                }
+            )
+            ack = ws.receive_json()
+            assert ack["type"] == "event_ack"
+            assert ack["payload"]["ok"] is True
+            assert ack["payload"]["kind"] == "update_result"
+            assert ack["payload"]["status"] == "updated_restarting"
+
+        events = app.state.parental.store.list_events(limit=20)
+        assert any(e["event_type"] == "agent_update" and "v0.3.2" in e["summary"] for e in events)
+

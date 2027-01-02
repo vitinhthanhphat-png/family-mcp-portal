@@ -37,6 +37,7 @@ var (
 	ErrSelfTestFailed      = errors.New("candidate binary --selftest failed")
 	ErrUnsafeCandidatePath = errors.New("candidate binary must reside directly inside install directory without symlinks/reparse points")
 	ErrVersionDowngrade    = errors.New("candidate version must be strictly newer than current version")
+	ErrNoBackupAvailable   = errors.New("no previous .old backup binary available for rollback")
 )
 
 // SelfTestFunc executes a verified candidate binary with fixed literal "--selftest".
@@ -347,6 +348,71 @@ func cmpInt(a, b int) int {
 		return 1
 	}
 	return 0
+}
+
+// Rollback verifies currentExe+".old" inside the install directory, executes its --selftest,
+// swaps currentExe -> currentExe+".failed" and .old -> currentExe, resets NTFS ACLs, and removes .failed.
+func Rollback(ctx context.Context, currentExe string, selfTestFn SelfTestFunc) error {
+	if strings.TrimSpace(currentExe) == "" {
+		return ErrUnsafeCandidatePath
+	}
+	curAbs, err := filepath.Abs(filepath.Clean(currentExe))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnsafeCandidatePath, err)
+	}
+	backupPath := curAbs + ".old"
+	if _, err := os.Lstat(backupPath); os.IsNotExist(err) {
+		return ErrNoBackupAvailable
+	}
+	curAbs, backupAbs, err := validateCandidatePath(curAbs, backupPath)
+	if err != nil {
+		return err
+	}
+	if selfTestFn == nil {
+		selfTestFn = DefaultSelfTest
+	}
+	if err := selfTestFn(ctx, backupAbs); err != nil {
+		return fmt.Errorf("rollback backup selftest failed: %w", err)
+	}
+
+	failedPath := curAbs + ".failed"
+	_ = os.Remove(failedPath)
+	if err := MoveReplace(curAbs, failedPath); err != nil {
+		return fmt.Errorf("move current binary aside for rollback: %w", err)
+	}
+	if err := MoveReplace(backupAbs, curAbs); err != nil {
+		_ = MoveReplace(failedPath, curAbs)
+		return fmt.Errorf("restore backup binary (reverted): %w", err)
+	}
+	if err := ResetInstalledBinaryACL(curAbs); err != nil {
+		return fmt.Errorf("reset rolled-back binary acl: %w", err)
+	}
+	_ = os.Remove(failedPath)
+	return nil
+}
+
+// CleanupStaleStagingFiles removes leftover .fmp-update-*.exe and *.failed files in the install
+// directory while preserving fmp-agent.exe.old so manual --rollback remains available.
+func CleanupStaleStagingFiles(currentExe string) {
+	if strings.TrimSpace(currentExe) == "" {
+		return
+	}
+	dir := filepath.Dir(filepath.Clean(currentExe))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		lower := strings.ToLower(name)
+		if (strings.HasPrefix(lower, ".fmp-update-") && strings.HasSuffix(lower, ".exe")) ||
+			strings.HasSuffix(lower, ".failed") {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 // CleanupOldBinary removes any leftover .old executable after a successful restart.
